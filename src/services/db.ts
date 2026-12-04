@@ -1,5 +1,5 @@
 import knexFactory, { Knex } from 'knex';
-import { CertificateRecord, CertificateStatus } from '../models/certificate';
+import { CertificateRecord, CertificateStatus, SerialisedRecord } from '../models/certificate';
 
 type CertificateRow = {
   id: string;
@@ -48,8 +48,22 @@ export class PgCertificateStore {
     });
   }
 
-  async upsertCertificate(record: CertificateRecord): Promise<void> {
-    const json = (val: unknown) => (val === undefined ? null : JSON.stringify(val));
+  async close(): Promise<void> {
+    await this.knex.destroy();
+  }
+
+  async upsertCertificate(record: CertificateRecord, serialised?: SerialisedRecord): Promise<void> {
+    // Ingestion hands over the JSON text it already produced, so a payload is never stringified a second time
+    // here, at a different stack depth. Callers that pass none get the text computed from the record.
+    const text = serialised ?? {
+      rawPayload: JSON.stringify(record.rawPayload ?? null),
+      parsedPayload: record.parsedPayload === undefined ? null : JSON.stringify(record.parsedPayload),
+      validationErrors: record.validationErrors === undefined ? null : JSON.stringify(record.validationErrors),
+      signatureVerifiedBy:
+        (record as any).parsedPayload?.signatureVerifiedBy === undefined
+          ? null
+          : JSON.stringify((record as any).parsedPayload.signatureVerifiedBy),
+    };
 
     await this.knex('certificates')
       .insert({
@@ -59,16 +73,14 @@ export class PgCertificateStore {
         slot: record.slot,
         provider: record.provider,
         metadata_key: record.metadataKey,
-        raw_payload: this.knex.raw('?::jsonb', json(record.rawPayload)),
-        parsed_payload: record.parsedPayload ? this.knex.raw('?::jsonb', json(record.parsedPayload)) : null,
+        raw_payload: this.knex.raw('?::jsonb', text.rawPayload),
+        parsed_payload: record.parsedPayload ? this.knex.raw('?::jsonb', text.parsedPayload) : null,
         certificate_type: record.certificateType,
         status: record.status,
-        validation_errors: record.validationErrors
-          ? this.knex.raw('?::jsonb', json(record.validationErrors))
-          : null,
+        validation_errors: record.validationErrors ? this.knex.raw('?::jsonb', text.validationErrors) : null,
         signature_valid: (record as any).parsedPayload?.signatureValid ?? null,
         signature_verified_by: (record as any).parsedPayload?.signatureVerifiedBy
-          ? this.knex.raw('?::jsonb', json((record as any).parsedPayload?.signatureVerifiedBy))
+          ? this.knex.raw('?::jsonb', text.signatureVerifiedBy)
           : null,
         observed_at: record.observedAt,
         validated_at: record.validatedAt,
@@ -82,16 +94,14 @@ export class PgCertificateStore {
         slot: record.slot,
         provider: record.provider,
         metadata_key: record.metadataKey,
-        raw_payload: this.knex.raw('?::jsonb', json(record.rawPayload)),
-        parsed_payload: record.parsedPayload ? this.knex.raw('?::jsonb', json(record.parsedPayload)) : null,
+        raw_payload: this.knex.raw('?::jsonb', text.rawPayload),
+        parsed_payload: record.parsedPayload ? this.knex.raw('?::jsonb', text.parsedPayload) : null,
         certificate_type: record.certificateType,
         status: record.status,
-        validation_errors: record.validationErrors
-          ? this.knex.raw('?::jsonb', json(record.validationErrors))
-          : null,
+        validation_errors: record.validationErrors ? this.knex.raw('?::jsonb', text.validationErrors) : null,
         signature_valid: (record as any).parsedPayload?.signatureValid ?? null,
         signature_verified_by: (record as any).parsedPayload?.signatureVerifiedBy
-          ? this.knex.raw('?::jsonb', json((record as any).parsedPayload?.signatureVerifiedBy))
+          ? this.knex.raw('?::jsonb', text.signatureVerifiedBy)
           : null,
         observed_at: record.observedAt,
         validated_at: record.validatedAt,
@@ -132,6 +142,12 @@ export class PgCertificateStore {
       scopeId: row.scope_id,
       nonce: row.nonce ? Number(row.nonce) : undefined,
     }));
+  }
+
+  async getStoredTxHashes(txHashes: string[]): Promise<Set<string>> {
+    if (!txHashes.length) return new Set();
+    const rows = (await this.knex('certificates').whereIn('tx_hash', txHashes).select('tx_hash')) as { tx_hash: string }[];
+    return new Set(rows.map((r) => r.tx_hash));
   }
 
   async getMaxNonce(scopeId: string): Promise<number | undefined> {

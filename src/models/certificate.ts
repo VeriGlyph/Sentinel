@@ -18,3 +18,11 @@ export interface CertificateRecord {
   scopeId?: string;
   nonce?: number;
 }
+
+/** The JSON text the store writes for a record, produced once by ingestion so the store never serialises the payloads again. */
+export interface SerialisedRecord {
+  rawPayload: string;
+  parsedPayload: string | null;
+  validationErrors: string | null;
+  signatureVerifiedBy: string | null;
+}

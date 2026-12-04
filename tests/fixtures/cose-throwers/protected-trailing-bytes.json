@@ -1,0 +1,35 @@
+{
+  "caseId": "cip88/witness-cose/protected-trailing-bytes",
+  "source": "https://github.com/can-i-use-cardano/can-i-use-cardano",
+  "payload": {
+    "0": 2,
+    "1": {
+      "1": [
+        1,
+        "0x27a11f4baddbdfeff0ca4991fb97fd5fa31f80add7328097091b7e96"
+      ],
+      "2": [],
+      "3": [
+        2
+      ],
+      "4": 100000000,
+      "7": "0x1924885089636996a5bbc7cc15a1dd4524e3ab3f6570198f3e3ea58e53baf605"
+    },
+    "2": [
+      {
+        "1": {
+          "1": 1,
+          "3": -8,
+          "-1": 6,
+          "-2": "0x3281aa2dcf03355daad7545b826838af90fd35fda11f0a4bfaf2afee0b26c7a0"
+        },
+        "2": [
+          "0xa101276761646472657373581c27a11f4baddbdfeff0ca4991fb97fd5fa31f80add7328097091b7e96",
+          0,
+          "0x02c28d522a1c6db6e1d6893edd3e46aaae497238d9435443f95b9639b81d07d3",
+          "0xf3d3acc64769ee04cfafc3c8ad50593b23d7083aaceaf03b0e93d5e8e86adfe9022459e93f08c539d86eb2c1dd686b48a33084792dfa5e4967743dbbd2d6a90f"
+        ]
+      }
+    ]
+  }
+}

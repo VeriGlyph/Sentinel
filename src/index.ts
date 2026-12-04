@@ -7,7 +7,7 @@ import { ProviderCheckpoint } from './providers/provider';
 import { certificatesRouter } from './routes/certificates';
 import { InMemoryCertificateStore } from './services/certificate-service';
 import { PgCertificateStore } from './services/db';
-import { ingestProviderEvents } from './services/certificate-ingestion';
+import { Follower } from './services/follower';
 
 const logger = pino({
   transport: {
@@ -30,9 +30,9 @@ async function main() {
       projectId: config.blockfrost.projectId,
       network: config.blockfrost.network,
       metadataKey: 867,
-      startHeight: config.blockfrost.startHeight,
       rateLimitPerSecond: config.blockfrost.rateLimitPerSecond,
       pageSize: config.blockfrost.pageSize,
+      warn: (message) => logger.warn(message),
     });
     logger.info(
       { provider: provider.name, startHeight: config.blockfrost.startHeight, rateLimit: config.blockfrost.rateLimitPerSecond },
@@ -53,6 +53,8 @@ async function main() {
 
   const basePollIntervalMs = process.env.POLL_INTERVAL_MS ? Number(process.env.POLL_INTERVAL_MS) : 5000;
   const tipPollIntervalMs = process.env.TIP_POLL_INTERVAL_MS ? Number(process.env.TIP_POLL_INTERVAL_MS) : 60000;
+  const reconcileEnv = Number(process.env.RECONCILE_INTERVAL_MS);
+  const reconcileIntervalMs = process.env.RECONCILE_INTERVAL_MS && Number.isFinite(reconcileEnv) && reconcileEnv >= 0 ? reconcileEnv : 3_600_000;
   let nextPollInterval = basePollIntervalMs;
 
   const loadCheckpoint = async () => {
@@ -66,28 +68,29 @@ async function main() {
 
   await loadCheckpoint();
 
+  const follower = provider
+    ? new Follower(
+        provider,
+        store,
+        {
+          startHeight: config.blockfrost?.startHeight,
+          nativeScriptResolver: provider,
+          reconcileIntervalMs,
+          saveCheckpoint: async (cp) => {
+            if (useDb) await (store as PgCertificateStore).setCheckpoint(provider!.name, cp.cursor!, cp.lastTxHash);
+          },
+          log: (msg, info) => logger.info(info, msg),
+          warn: (msg, info) => logger.warn(info, msg),
+        },
+        checkpoint
+      )
+    : undefined;
+
   const poll = async () => {
-    if (!provider) return;
+    if (!follower) return;
     try {
-      const events = await provider.pullSince(checkpoint);
-      if (events.length) {
-        await ingestProviderEvents(events, store, { nativeScriptResolver: provider });
-        const pageSize = provider.getPageSize();
-        const pageFull = events.length >= pageSize;
-        if (pageFull) {
-          checkpoint = { cursor: (checkpoint.cursor ?? 1) + 1, lastTxHash: events[events.length - 1].txHash };
-        } else {
-          checkpoint = { cursor: checkpoint.cursor ?? 1, lastTxHash: events[events.length - 1].txHash };
-        }
-        if (useDb) {
-          await (store as PgCertificateStore).setCheckpoint(provider.name, checkpoint.cursor!, checkpoint.lastTxHash);
-        }
-        logger.info({ page: checkpoint.cursor, count: events.length, pageFull }, 'ingested provider events');
-        // When we hit a partial page we are likely near the tip; slow down to avoid burning credits
-        nextPollInterval = pageFull ? basePollIntervalMs : tipPollIntervalMs;
-      } else {
-        nextPollInterval = tipPollIntervalMs;
-      }
+      const result = await follower.step();
+      nextPollInterval = result.atTip ? tipPollIntervalMs : basePollIntervalMs;
     } catch (err) {
       logger.error({ err }, 'provider poll failed');
       if ((err as any)?.status === 404) {

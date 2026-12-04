@@ -35,7 +35,7 @@ export interface CorpusFile {
 export const sortChainOrder = (txs: CorpusTx[]): CorpusTx[] =>
   [...txs].sort((a, b) => a.block_height - b.block_height || a.block_index - b.block_index);
 
-/** Builds an event the way BlockfrostProvider.pullSince does, from db-sync's tx_metadata.json. */
+/** Builds an event the way the Blockfrost listing serves it, from db-sync's tx_metadata.json. */
 export function toEvent(tx: CorpusTx): ProviderEvent {
   return {
     txHash: tx.hash,

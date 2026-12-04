@@ -1,4 +1,4 @@
-import { CertificateRecord, CertificateStatus } from '../models/certificate';
+import { CertificateRecord, CertificateStatus, SerialisedRecord } from '../models/certificate';
 
 export interface CertificateFilters {
   status?: CertificateStatus;
@@ -11,7 +11,7 @@ export interface CertificateFilters {
 export class InMemoryCertificateStore {
   private store: Map<string, CertificateRecord> = new Map();
 
-  async upsertCertificate(record: CertificateRecord): Promise<void> {
+  async upsertCertificate(record: CertificateRecord, _serialised?: SerialisedRecord): Promise<void> {
     this.store.set(record.id, record);
   }
 
@@ -24,6 +24,11 @@ export class InMemoryCertificateStore {
       if (filters.scopeId && record.scopeId !== filters.scopeId) return false;
       return true;
     });
+  }
+
+  async getStoredTxHashes(txHashes: string[]): Promise<Set<string>> {
+    const wanted = new Set(txHashes);
+    return new Set([...this.store.values()].map((r) => r.txHash).filter((h) => wanted.has(h)));
   }
 
   async getMaxNonce(scopeId: string): Promise<number | undefined> {
