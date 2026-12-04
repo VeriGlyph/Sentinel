@@ -153,7 +153,7 @@ function parseScope(scope: z.infer<typeof scopeArray>): ParsedScopeResult {
     }
     if (scopeId === 0) {
         if (typeof target !== 'string' || !assertHexLength(target, 28)) {
-            return {ok: false, errors: ['invalid policyId in scope', target.length, assertHexLength(target, 28)]};
+            return {ok: false, errors: ['invalid policyId in scope']};
         }
         const scripts = Array.isArray(maybeScripts)
             ? maybeScripts.filter((s): s is string => typeof s === 'string' && isHex(s))

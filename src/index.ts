@@ -53,6 +53,8 @@ async function main() {
 
   const basePollIntervalMs = process.env.POLL_INTERVAL_MS ? Number(process.env.POLL_INTERVAL_MS) : 5000;
   const tipPollIntervalMs = process.env.TIP_POLL_INTERVAL_MS ? Number(process.env.TIP_POLL_INTERVAL_MS) : 60000;
+  const reconcileEnv = Number(process.env.RECONCILE_INTERVAL_MS);
+  const reconcileIntervalMs = process.env.RECONCILE_INTERVAL_MS && Number.isFinite(reconcileEnv) && reconcileEnv >= 0 ? reconcileEnv : 3_600_000;
   let nextPollInterval = basePollIntervalMs;
 
   const loadCheckpoint = async () => {
@@ -73,6 +75,7 @@ async function main() {
         {
           startHeight: config.blockfrost?.startHeight,
           nativeScriptResolver: provider,
+          reconcileIntervalMs,
           saveCheckpoint: async (cp) => {
             if (useDb) await (store as PgCertificateStore).setCheckpoint(provider!.name, cp.cursor!, cp.lastTxHash);
           },

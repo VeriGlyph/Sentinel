@@ -104,14 +104,15 @@ describe('Follower over a stubbed Blockfrost', () => {
     expect(bf.requests).toEqual(Array(3).fill('/metadata/txs/labels/867?order=desc&page=1&count=5'));
   });
 
-  it('costs the probe plus one /txs per new item, ingested oldest first', async () => {
+  it('costs the probe, one confirming page and one /txs per new item, ingested oldest first', async () => {
     const f = await backfilled(7);
     bf.add(8);
     bf.add(9);
     bf.add(10);
     const r = await f.step();
     expect(r.ingested).toBe(3);
-    expect(lists(bf.requests)).toHaveLength(1);
+    // the page holding the new items, then one whole page of known ones that ends the walk
+    expect(lists(bf.requests)).toHaveLength(2);
     expect(txs(bf.requests)).toEqual([10, 9, 8].map((i) => `/txs/${hash(i)}`));
     expect((await store.getCertificates()).slice(-3).map((c) => c.txHash)).toEqual([8, 9, 10].map(hash));
     bf.requests.length = 0;
@@ -119,12 +120,12 @@ describe('Follower over a stubbed Blockfrost', () => {
     expect(bf.requests).toHaveLength(1);
   });
 
-  it('reads further desc pages only when a whole page is new, and fetches each tx once', async () => {
+  it('reads further desc pages until a whole page is known, and fetches each tx once', async () => {
     const f = await backfilled(4);
     for (let i = 5; i <= 15; i++) bf.add(i);
     const r = await f.step();
     expect(r.ingested).toBe(11);
-    expect(lists(bf.requests)).toHaveLength(3);
+    expect(lists(bf.requests)).toHaveLength(4);
     expect(new Set(txs(bf.requests)).size).toBe(11);
     expect(txs(bf.requests)).toHaveLength(11);
     expect((await store.getCertificates()).map((c) => c.txHash)).toEqual(Array.from({ length: 15 }, (_, i) => hash(i + 1)));

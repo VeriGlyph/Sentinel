@@ -11,6 +11,13 @@ export interface FollowerOptions {
   /** How many items the tip probe asks for. Larger gaps are read with further pages of the same size. */
   tipCount?: number;
   nativeScriptResolver?: NativeScriptResolver;
+  /** Pages the tip walk may read in one step before it hands over to the backfill. Default 20. */
+  maxTipPages?: number;
+  /** How often the whole label is re-listed oldest first to find registrations the tip walk missed. Default one hour; 0 disables. */
+  reconcileIntervalMs?: number;
+  /** Items per page of the reconciliation sweep. Default 100. */
+  sweepCount?: number;
+  now?: () => number;
   /** Called after a step that ingested or moved the cursor, so a restart resumes there. */
   saveCheckpoint?: (checkpoint: ProviderCheckpoint) => Promise<void>;
   log?: (msg: string, info?: Record<string, unknown>) => void;
@@ -39,8 +46,14 @@ export class Follower {
   private mode: 'start' | 'backfill' | 'tip' = 'start';
   private checkpoint: ProviderCheckpoint;
   private readonly remembered = new Set<string>();
-  private readonly positions = new Map<string, ProviderEvent>();
+  /** Only what the position lookup returned; the event is built from the listing that is being read. */
+  private readonly positions = new Map<string, { blockHeight: number; slot: number; txHash: string }>();
   private readonly tipCount: number;
+  private readonly maxTipPages: number;
+  private readonly reconcileIntervalMs: number;
+  private readonly sweepCount: number;
+  private readonly now: () => number;
+  private lastReconcile: number | undefined;
 
   constructor(
     private readonly provider: ProviderClient,
@@ -50,6 +63,10 @@ export class Follower {
   ) {
     this.checkpoint = { cursor: checkpoint?.cursor ?? 1, lastTxHash: checkpoint?.lastTxHash };
     this.tipCount = options.tipCount ?? 5;
+    this.maxTipPages = options.maxTipPages ?? 20;
+    this.reconcileIntervalMs = options.reconcileIntervalMs ?? 3_600_000;
+    this.sweepCount = options.sweepCount ?? 100;
+    this.now = options.now ?? Date.now;
   }
 
   getMode() {
@@ -80,34 +97,37 @@ export class Follower {
     return !!start && blockHeight < start;
   }
 
-  /** Fetches the position of an item once; null when it is below startHeight (and remembered as such). */
+  /** Builds the event for an item, fetching its position once; null when it is below startHeight (remembered as such). */
   private async toEvent(item: LabelItem): Promise<ProviderEvent | null> {
-    let event = this.positions.get(item.txHash);
-    if (!event) {
-      const tx = await this.provider.fetchTx(item.txHash);
-      if (this.belowStart(tx.blockHeight)) {
+    let pos = this.positions.get(item.txHash);
+    if (!pos) {
+      pos = await this.provider.fetchTx(item.txHash);
+      if (this.belowStart(pos.blockHeight)) {
         this.remembered.add(item.txHash);
         return null;
       }
-      event = {
-        txHash: tx.txHash,
-        blockHeight: tx.blockHeight,
-        slot: tx.slot,
-        provider: this.provider.name,
-        metadataKey: item.metadataKey,
-        payload: item.payload,
-        observedAt: new Date().toISOString(),
-        ...(item.payload === null ? { metadataUnavailable: true } : {}),
-      };
-      this.positions.set(item.txHash, event);
+      this.positions.set(item.txHash, pos);
     }
-    return event;
+    return {
+      txHash: pos.txHash,
+      blockHeight: pos.blockHeight,
+      slot: pos.slot,
+      provider: this.provider.name,
+      metadataKey: item.metadataKey,
+      payload: item.payload,
+      observedAt: new Date().toISOString(),
+      ...(item.payload === null ? { metadataUnavailable: true } : {}),
+    };
   }
 
   private async ingest(events: ProviderEvent[]) {
     if (!events.length) return;
-    await ingestProviderEvents(events, this.store, { nativeScriptResolver: this.options.nativeScriptResolver });
-    for (const e of events) this.positions.delete(e.txHash);
+    try {
+      await ingestProviderEvents(events, this.store, { nativeScriptResolver: this.options.nativeScriptResolver });
+    } finally {
+      // Stored, or the step failed and the next one starts from a fresh listing.
+      for (const e of events) this.positions.delete(e.txHash);
+    }
   }
 
   private async save() {
@@ -133,37 +153,57 @@ export class Follower {
       cursor: pageFull ? cursor + 1 : cursor,
       lastTxHash: items.length ? items[items.length - 1].txHash : this.checkpoint.lastTxHash,
     };
-    if (!pageFull) this.mode = 'tip';
+    if (!pageFull) {
+      this.mode = 'tip';
+      this.lastReconcile = this.now(); // the backfill just listed everything
+    }
     if (items.length || events.length) await this.save();
     this.options.log?.('backfill page', { page: cursor, listed: items.length, ingested: events.length, pageFull });
     return { atTip: !pageFull, listed: items.length, ingested: events.length };
   }
 
   private async tipStep(): Promise<StepResult> {
+    let swept = 0;
+    if (this.reconcileIntervalMs > 0 && (this.lastReconcile === undefined || this.now() - this.lastReconcile >= this.reconcileIntervalMs)) {
+      swept = await this.reconcile();
+      this.lastReconcile = this.now();
+    }
+
     const collected: ProviderEvent[] = [];
+    const added: string[] = [];
     const seen = new Set<string>();
     let listed = 0;
-    for (let page = 1; ; page++) {
-      const items = await this.provider.listPage(page, 'desc', this.tipCount);
-      listed += items.length;
-      const known = await this.known(items);
-      let stop = items.length < this.tipCount;
-      for (const item of items) {
-        if (known.has(item.txHash)) {
-          stop = true;
-          break;
+    try {
+      for (let page = 1; ; page++) {
+        if (page > this.maxTipPages) {
+          // Far behind: let the backfill ingest in chain order instead of the newest items first.
+          this.options.log?.('tip walk reached its page bound; backfilling', { pages: this.maxTipPages });
+          this.mode = 'backfill';
+          return { atTip: false, listed, ingested: swept };
         }
-        // A registration that landed mid-walk shifts later pages by one; the repeat is not new.
-        if (seen.has(item.txHash)) continue;
-        seen.add(item.txHash);
-        const event = await this.toEvent(item);
-        if (!event) {
-          stop = true;
-          break;
+        const items = await this.provider.listPage(page, 'desc', this.tipCount);
+        listed += items.length;
+        if (!items.length) break;
+        const known = await this.known(items);
+        if (items.every((i) => known.has(i.txHash))) break;
+        let belowStart = false;
+        for (const item of items) {
+          if (known.has(item.txHash)) continue;
+          // A registration that landed mid-walk shifts later pages by one; the repeat is not new.
+          if (seen.has(item.txHash)) continue;
+          seen.add(item.txHash);
+          const had = this.positions.has(item.txHash);
+          const event = await this.toEvent(item);
+          if (!had && event) added.push(item.txHash);
+          if (!event) belowStart = true;
+          else collected.push(event);
         }
-        collected.push(event);
+        // Everything older than an item below startHeight is below it too.
+        if (belowStart) break;
       }
-      if (stop) break;
+    } catch (err) {
+      for (const h of added) this.positions.delete(h);
+      throw err;
     }
     if (collected.length) {
       collected.reverse();
@@ -172,6 +212,36 @@ export class Follower {
       await this.save();
       this.options.log?.('tip registrations ingested', { count: collected.length });
     }
-    return { atTip: true, listed, ingested: collected.length };
+    return { atTip: true, listed, ingested: collected.length + swept };
+  }
+
+  /**
+   * Lists the whole label oldest first and ingests any transaction not yet stored or remembered. Such a
+   * transaction was missed by the tip walk, so it is ingested out of chain order; sequence rules that depend
+   * on order are not re-evaluated.
+   */
+  private async reconcile(): Promise<number> {
+    let found = 0;
+    for (let page = 1; ; page++) {
+      const items = await this.provider.listPage(page, 'asc', this.sweepCount);
+      if (!items.length) break;
+      const known = await this.known(items);
+      const events: ProviderEvent[] = [];
+      for (const item of items) {
+        if (known.has(item.txHash)) continue;
+        const event = await this.toEvent(item);
+        if (event) events.push(event);
+      }
+      if (events.length) {
+        this.options.log?.('reconciliation found registrations the tip walk missed; ingesting them out of chain order', {
+          count: events.length,
+          txHashes: events.map((e) => e.txHash),
+        });
+        await this.ingest(events);
+        found += events.length;
+      }
+      if (items.length < this.sweepCount) break;
+    }
+    return found;
   }
 }

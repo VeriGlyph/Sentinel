@@ -13,6 +13,17 @@ export interface AppConfig {
   };
 }
 
+/** A page size must be a positive integer; anything else falls back to the provider's default, with a warning. */
+export function parsePageSize(raw: string | undefined, warn: (message: string) => void = console.warn): number | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    warn(`BLOCKFROST_PAGE_SIZE=${JSON.stringify(raw)} is not a positive integer; using the default`);
+    return undefined;
+  }
+  return value;
+}
+
 export function loadConfig(): AppConfig {
   const port = process.env.PORT ? Number(process.env.PORT) : 3000;
   const projectId = process.env.BLOCKFROST_PROJECT_ID;
@@ -29,7 +40,7 @@ export function loadConfig(): AppConfig {
           rateLimitPerSecond: process.env.BLOCKFROST_RATE_LIMIT
             ? Number(process.env.BLOCKFROST_RATE_LIMIT)
             : undefined,
-          pageSize: process.env.BLOCKFROST_PAGE_SIZE ? Number(process.env.BLOCKFROST_PAGE_SIZE) : undefined,
+          pageSize: parsePageSize(process.env.BLOCKFROST_PAGE_SIZE),
         }
       : undefined;
 
