@@ -80,6 +80,7 @@ async function main() {
             if (useDb) await (store as PgCertificateStore).setCheckpoint(provider!.name, cp.cursor!, cp.lastTxHash);
           },
           log: (msg, info) => logger.info(info, msg),
+          warn: (msg, info) => logger.warn(info, msg),
         },
         checkpoint
       )

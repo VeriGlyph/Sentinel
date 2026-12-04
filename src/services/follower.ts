@@ -21,6 +21,8 @@ export interface FollowerOptions {
   /** Called after a step that ingested or moved the cursor, so a restart resumes there. */
   saveCheckpoint?: (checkpoint: ProviderCheckpoint) => Promise<void>;
   log?: (msg: string, info?: Record<string, unknown>) => void;
+  /** Receives conditions worth attention, such as a registration found out of chain order. Defaults to `log`. */
+  warn?: (msg: string, info?: Record<string, unknown>) => void;
 }
 
 export interface StepResult {
@@ -35,12 +37,14 @@ export interface StepResult {
  * Follows a provider's listing of transactions carrying a metadata label: one walk through history oldest
  * first (the backfill), then at the tip a probe of the newest few items per step.
  *
- * The tip walk stops at the first transaction it already knows and assumes every older one is known too.
- * That holds because every listed item ends up either stored or remembered in process:
- * - items are ingested oldest first, so stored items always form a prefix of the listing;
+ * The tip walk stops at the first page whose items are all known, so a new transaction that a short rollback
+ * lists below a re-included one is still found. Every listed item ends up either stored or remembered in process:
+ * - items are ingested oldest first, so stored items normally form a prefix of the listing;
  * - an item whose metadata has no JSON rendering is ingested as an `unparsed` record, so it is stored;
  * - an item below startHeight is remembered, and the walk stops at it, because everything older is older still.
- * Each transaction's position is fetched once, when the item is first seen.
+ * An older item the walk still misses (a page that shifted mid-walk, a short page) is picked up by the periodic
+ * reconciliation sweep, which lists the whole label. Each transaction's position is fetched once, when the item
+ * is first seen.
  */
 export class Follower {
   private mode: 'start' | 'backfill' | 'tip' = 'start';
@@ -80,6 +84,9 @@ export class Follower {
       const known = await this.known(newest);
       const caughtUp = newest.length > 0 && known.has(newest[0].txHash);
       this.mode = caughtUp ? 'tip' : 'backfill';
+      // The saved cursor is a hint from a run with possibly another page size or listing; the stored-hash
+      // filter makes a walk from page 1 cheap, and it keeps the backfill in chain order.
+      if (!caughtUp) this.checkpoint = { ...this.checkpoint, cursor: 1 };
       this.options.log?.('follower started', { mode: this.mode });
       if (caughtUp) return { atTip: true, listed: newest.length, ingested: 0 };
     }
@@ -163,12 +170,6 @@ export class Follower {
   }
 
   private async tipStep(): Promise<StepResult> {
-    let swept = 0;
-    if (this.reconcileIntervalMs > 0 && (this.lastReconcile === undefined || this.now() - this.lastReconcile >= this.reconcileIntervalMs)) {
-      swept = await this.reconcile();
-      this.lastReconcile = this.now();
-    }
-
     const collected: ProviderEvent[] = [];
     const added: string[] = [];
     const seen = new Set<string>();
@@ -179,7 +180,8 @@ export class Follower {
           // Far behind: let the backfill ingest in chain order instead of the newest items first.
           this.options.log?.('tip walk reached its page bound; backfilling', { pages: this.maxTipPages });
           this.mode = 'backfill';
-          return { atTip: false, listed, ingested: swept };
+          this.checkpoint = { ...this.checkpoint, cursor: 1 };
+          return { atTip: false, listed, ingested: 0 };
         }
         const items = await this.provider.listPage(page, 'desc', this.tipCount);
         listed += items.length;
@@ -212,7 +214,25 @@ export class Follower {
       await this.save();
       this.options.log?.('tip registrations ingested', { count: collected.length });
     }
+    const swept = await this.reconcileIfDue();
     return { atTip: true, listed, ingested: collected.length + swept };
+  }
+
+  /** A failing sweep is logged and retried at the next interval; it never fails the poll, so new registrations still arrive. */
+  private async reconcileIfDue(): Promise<number> {
+    const due =
+      this.reconcileIntervalMs > 0 &&
+      (this.lastReconcile === undefined || this.now() - this.lastReconcile >= this.reconcileIntervalMs);
+    if (!due) return 0;
+    this.lastReconcile = this.now();
+    try {
+      return await this.reconcile();
+    } catch (err) {
+      (this.options.warn ?? this.options.log)?.('reconciliation sweep failed; retrying at the next interval', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return 0;
+    }
   }
 
   /**
@@ -221,27 +241,37 @@ export class Follower {
    * on order are not re-evaluated.
    */
   private async reconcile(): Promise<number> {
-    let found = 0;
+    const missed: { event: ProviderEvent; index: number }[] = [];
+    let lastKnown = -1;
+    let index = 0;
     for (let page = 1; ; page++) {
       const items = await this.provider.listPage(page, 'asc', this.sweepCount);
       if (!items.length) break;
       const known = await this.known(items);
-      const events: ProviderEvent[] = [];
       for (const item of items) {
-        if (known.has(item.txHash)) continue;
-        const event = await this.toEvent(item);
-        if (event) events.push(event);
-      }
-      if (events.length) {
-        this.options.log?.('reconciliation found registrations the tip walk missed; ingesting them out of chain order', {
-          count: events.length,
-          txHashes: events.map((e) => e.txHash),
-        });
-        await this.ingest(events);
-        found += events.length;
+        if (known.has(item.txHash)) lastKnown = index;
+        else {
+          const event = await this.toEvent(item);
+          if (event) missed.push({ event, index });
+        }
+        index++;
       }
       if (items.length < this.sweepCount) break;
     }
-    return found;
+    if (!missed.length) return 0;
+    // One that is older than something already stored was missed by the tip walk and is ingested out of chain
+    // order; one newer than everything stored is simply new and is ingested in order.
+    const outOfOrder = missed.filter((m) => m.index < lastKnown).map((m) => m.event.txHash);
+    if (outOfOrder.length) {
+      (this.options.warn ?? this.options.log)?.('reconciliation found registrations older than stored ones; ingesting them out of chain order', {
+        count: outOfOrder.length,
+        txHashes: outOfOrder,
+      });
+    }
+    if (outOfOrder.length < missed.length) {
+      this.options.log?.('reconciliation found registrations newer than everything stored', { count: missed.length - outOfOrder.length });
+    }
+    await this.ingest(missed.map((m) => m.event));
+    return missed.length;
   }
 }

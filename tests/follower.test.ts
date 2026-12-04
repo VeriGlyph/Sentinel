@@ -140,7 +140,7 @@ describe('Follower over a stubbed Blockfrost', () => {
     expect(restarted.getMode()).toBe('tip');
   });
 
-  it('resumes the backfill from the saved cursor after a restart when the store is behind', async () => {
+  it('restarts the backfill at page 1 after a restart when the store is behind, without refetching stored items', async () => {
     for (let i = 1; i <= 7; i++) bf.add(i);
     const first = follower();
     await first.step(); // start probe, then page 1
@@ -149,12 +149,13 @@ describe('Follower over a stubbed Blockfrost', () => {
     expect((await store.getCertificates()).length).toBe(6);
     bf.requests.length = 0;
     const second = follower({ checkpoint: { cursor: 3 } });
-    expect((await second.step()).atTip).toBe(true);
+    await second.step(); // page 1 of the listing, everything on it stored
     expect(bf.requests).toEqual([
       '/metadata/txs/labels/867?order=desc&page=1&count=5',
-      '/metadata/txs/labels/867?order=asc&page=3&count=3',
-      `/txs/${hash(7)}`,
+      '/metadata/txs/labels/867?order=asc&page=1&count=3',
     ]);
+    for (let i = 0; i < 3; i++) await second.step();
+    expect(txs(bf.requests)).toEqual([`/txs/${hash(7)}`]);
     expect((await store.getCertificates()).length).toBe(7);
   });
 

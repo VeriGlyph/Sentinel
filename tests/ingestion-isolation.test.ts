@@ -237,15 +237,19 @@ describe('values the database cannot hold', () => {
         return super.upsertCertificate(record);
       }
     }
-    const code22 = Object.assign(new Error('invalid input syntax'), { code: '22P02' });
+    const sql = 'insert into "certificates" ("id", "raw_payload") values ($1, $2) on conflict ("id") do update set "id" = $3';
+    const code22 = Object.assign(new Error(`${sql} - invalid input syntax for type bigint`), { code: '22P02' });
     const store = new Rejecting([code22]);
     const [res] = await ingestProviderEvents([toEvent(good[0])], store);
     expect(store.calls).toHaveLength(2);
     expect(res.record.status).toBe('invalid');
     expect(res.record.rawPayload).toEqual({ unserialisable: true });
     expect(res.record.nonce).toBeUndefined();
-    expect(res.record.validationErrors?.some((e) => e.includes('invalid input syntax'))).toBe(true);
+    expect(res.record.validationErrors?.at(-1)).toBe('storage rejected: SQLSTATE 22P02: invalid input syntax for type bigint');
+    expect(res.record.validationErrors?.join(' ')).not.toContain('insert into');
 
+    const otherRange = new Rejecting([new RangeError('Invalid array length')]);
+    await expect(ingestProviderEvents([toEvent(good[1])], otherRange)).rejects.toThrow('Invalid array length');
     const rangeStore = new Rejecting([new RangeError('Maximum call stack size exceeded')]);
     const [res2] = await ingestProviderEvents([toEvent(good[1])], rangeStore);
     expect(res2.record.status).toBe('invalid');

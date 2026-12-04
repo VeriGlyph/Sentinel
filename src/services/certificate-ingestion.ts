@@ -89,7 +89,7 @@ export const NO_JSON_RENDERING = 'metadata has no JSON rendering (the provider r
 
 export const UNSERIALISABLE_PAYLOAD = { unserialisable: true };
 
-/** Payloads nested deeper than this are not stored: no registration needs it, and deeper values overflow the stack of whatever serialises them. */
+/** Payloads nested deeper than this are not stored: no real registration nests deeper than a handful of levels, and the cap bounds what Sentinel stores and serves. */
 export const MAX_PAYLOAD_DEPTH = 1000;
 
 /** The nonce column is a signed 64-bit integer; this is a limit of Sentinel's storage, not a rule of the standard. */
@@ -157,20 +157,33 @@ function serialise(record: CertificateRecord): SerialisedRecord {
 }
 
 /** Makes a record storable when its payloads are not: markers in place of the payloads, a null nonce, invalid. */
-function asUnstorable(record: CertificateRecord, reason: string): { record: CertificateRecord; serialised: SerialisedRecord } {
+function asUnstorable(
+  record: CertificateRecord,
+  reason: string,
+  prefix = 'payload could not be stored'
+): { record: CertificateRecord; serialised: SerialisedRecord } {
   const fallback: CertificateRecord = {
     ...record,
     rawPayload: UNSERIALISABLE_PAYLOAD,
     parsedPayload: undefined,
     nonce: undefined,
     status: 'invalid',
-    validationErrors: [...(record.validationErrors ?? []), sanitiseText(`payload could not be stored: ${reason}`)],
+    validationErrors: [...(record.validationErrors ?? []), sanitiseText(`${prefix}: ${reason}`)],
   };
   return { record: fallback, serialised: serialise(fallback) };
 }
 
 const isDataException = (err: unknown) =>
-  err instanceof RangeError || (typeof (err as any)?.code === 'string' && /^22/.test((err as any).code));
+  (err instanceof RangeError && /Maximum call stack size exceeded/.test(err.message)) ||
+  (typeof (err as any)?.code === 'string' && /^22/.test((err as any).code));
+
+/** What the database or driver said, without the SQL statement knex puts in front of it. */
+function storageReason(err: unknown): string {
+  const code = typeof (err as any)?.code === 'string' ? `SQLSTATE ${(err as any).code}: ` : '';
+  const message = err instanceof Error ? err.message : String(err);
+  const at = message.indexOf(' - ');
+  return `${code}${(at >= 0 ? message.slice(at + 3) : message).slice(0, 200)}`;
+}
 
 interface Evaluation {
   record: CertificateRecord;
@@ -395,8 +408,7 @@ export async function ingestProviderEvents(
     } catch (err) {
       // A data exception (SQLSTATE class 22) or a stack overflow is the input's doing, not the database being down.
       if (!isDataException(err)) throw err;
-      const reason = err instanceof Error ? err.message : String(err);
-      ({ record, serialised } = asUnstorable(record, reason));
+      ({ record, serialised } = asUnstorable(record, storageReason(err), 'storage rejected'));
       await store.upsertCertificate(record, serialised);
     }
     results.push({ record, ok: record.status === 'valid' });
