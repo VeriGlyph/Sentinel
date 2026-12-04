@@ -1,4 +1,4 @@
-import { CertificateRecord, CertificateStatus, SerialisedRecord } from '../models/certificate';
+import { CertificateRecord, CertificateStatus, ROLLED_BACK_MESSAGE, SerialisedRecord } from '../models/certificate';
 
 export interface CertificateFilters {
   status?: CertificateStatus;
@@ -10,8 +10,15 @@ export interface CertificateFilters {
 
 export class InMemoryCertificateStore {
   private store: Map<string, CertificateRecord> = new Map();
+  private writes = 0;
+
+  /** Counts writes, so a reader that caches results can tell they have gone stale. */
+  get revision(): number {
+    return this.writes;
+  }
 
   async upsertCertificate(record: CertificateRecord, _serialised?: SerialisedRecord): Promise<void> {
+    this.writes++;
     this.store.set(record.id, record);
   }
 
@@ -26,9 +33,88 @@ export class InMemoryCertificateStore {
     });
   }
 
+  /** Hashes of stored transactions that are still in service; a rolled back one is not stored as far as the follower is concerned. */
   async getStoredTxHashes(txHashes: string[]): Promise<Set<string>> {
     const wanted = new Set(txHashes);
-    return new Set([...this.store.values()].map((r) => r.txHash).filter((h) => wanted.has(h)));
+    return new Set(
+      [...this.store.values()].filter((r) => r.status !== 'rolled_back' && wanted.has(r.txHash)).map((r) => r.txHash)
+    );
+  }
+
+  async getRolledBackTxHashes(txHashes: string[]): Promise<Set<string>> {
+    const wanted = new Set(txHashes);
+    return new Set([...this.store.values()].filter((r) => r.status === 'rolled_back' && wanted.has(r.txHash)).map((r) => r.txHash));
+  }
+
+  /** In-service rows at or above `minHeight`. */
+  async getCertificatesFromHeight(minHeight: number): Promise<CertificateRecord[]> {
+    return [...this.store.values()].filter((r) => r.status !== 'rolled_back' && r.blockHeight >= minHeight);
+  }
+
+  /** In-service rows for the given transaction hashes. */
+  async getCertificatesByTxHashes(txHashes: string[]): Promise<CertificateRecord[]> {
+    const wanted = new Set(txHashes);
+    return [...this.store.values()].filter((r) => r.status !== 'rolled_back' && wanted.has(r.txHash));
+  }
+
+  /** How many rows are in service, whatever their age. */
+  async countInService(): Promise<number> {
+    return [...this.store.values()].filter((r) => r.status !== 'rolled_back').length;
+  }
+
+  /** In-service rows that have no block index yet, oldest first. */
+  async getRowsMissingBlockIndex(limit: number): Promise<CertificateRecord[]> {
+    return [...this.store.values()]
+      .filter((r) => r.status !== 'rolled_back' && r.blockIndex === undefined)
+      .sort((a, b) => a.blockHeight - b.blockHeight)
+      .slice(0, limit);
+  }
+
+  async setBlockIndex(id: string, blockIndex: number): Promise<void> {
+    const row = this.store.get(id);
+    if (!row) return;
+    this.writes++;
+    this.store.set(id, { ...row, blockIndex });
+  }
+
+  /** Every row of a scope, in no particular order. */
+  async getScopeCertificates(scopeId: string): Promise<CertificateRecord[]> {
+    return [...this.store.values()].filter((r) => r.scopeId === scopeId);
+  }
+
+  async markRolledBack(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      const row = this.store.get(id);
+      if (!row) continue;
+      this.writes++;
+      this.store.set(id, { ...row, status: 'rolled_back', validationErrors: [...(row.validationErrors ?? []), ROLLED_BACK_MESSAGE] });
+    }
+  }
+
+  async updatePosition(id: string, blockHeight: number, slot: number, blockIndex?: number): Promise<void> {
+    const row = this.store.get(id);
+    if (!row) return;
+    this.writes++;
+    this.store.set(id, { ...row, blockHeight, slot, blockIndex });
+  }
+
+  async deleteCertificates(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      this.writes++;
+      this.store.delete(id);
+    }
+  }
+
+  /** Runs `fn` and undoes every write it made if it throws. */
+  async withTransaction<T>(fn: (store: InMemoryCertificateStore) => Promise<T>): Promise<T> {
+    const snapshot = new Map(this.store);
+    try {
+      return await fn(this);
+    } catch (err) {
+      this.store = snapshot;
+      this.writes++;
+      throw err;
+    }
   }
 
   async getMaxNonce(scopeId: string): Promise<number | undefined> {

@@ -324,6 +324,7 @@ async function evaluate(
     txHash: event.txHash,
     blockHeight: event.blockHeight,
     slot: event.slot,
+    blockIndex: event.blockIndex,
     provider: event.provider,
     metadataKey: event.metadataKey,
     rawPayload: event.payload,
@@ -347,6 +348,14 @@ async function evaluate(
   return { record, scopeId };
 }
 
+/** The scope (policy or pool id, lower case hex) an event registers for, or undefined when its payload does not parse to one. */
+export function scopeIdOfEvent(event: ProviderEvent): string | undefined {
+  const validated = guarded(() => validateCip88(normalizeMetadata(event)));
+  if (!validated.ok || !validated.value.ok || !validated.value.data) return undefined;
+  const id = validated.value.data.scope.policyId ?? validated.value.data.scope.poolId;
+  return id ? normalizeHex(id) : undefined;
+}
+
 export async function ingestProviderEvents(
   events: ProviderEvent[],
   store: InMemoryCertificateStore | PgCertificateStore,
@@ -368,6 +377,7 @@ export async function ingestProviderEvents(
           txHash: event.txHash,
           blockHeight: event.blockHeight,
           slot: event.slot,
+          blockIndex: event.blockIndex,
           provider: event.provider,
           metadataKey: event.metadataKey,
           rawPayload: event.payload,
@@ -385,7 +395,8 @@ export async function ingestProviderEvents(
 
     // If we've already ingested this tx and scope, skip re-processing to avoid nonce/self-conflicts.
     if (scopeId) {
-      const existing = await store.getCertificates({ txHash: event.txHash, scopeId });
+      // A rolled back row is out of service: the transaction is back on chain and is judged again.
+      const existing = (await store.getCertificates({ txHash: event.txHash, scopeId })).filter((r) => r.status !== 'rolled_back');
       if (existing.length) {
         results.push({ record: existing[0], ok: existing[0].status === 'valid' });
         continue;
