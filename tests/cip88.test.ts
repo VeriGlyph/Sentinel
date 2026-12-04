@@ -1,7 +1,7 @@
 import {readFileSync} from 'fs';
 import path from 'path';
 import nacl from 'tweetnacl';
-import {normalizeForSignature, validateCip88, verifyCip88Signatures} from '../src/lib/cip88';
+import {getHash, isSignedByPoolColdKey, normalizeForSignature, validateCip88, verifyCip88Signatures} from '../src/lib/cip88';
 import {hexToBytes} from "../src/lib/hex";
 
 function loadJson(relPath: string) {
@@ -154,5 +154,24 @@ describe('validateCip88', () => {
         expect(result.ok).toBe(true);
         const sigResult = verifyCip88Signatures(result.registrationRaw!, result.data!);
         expect(sigResult.status).toBe('valid');
+    });
+});
+
+describe('isSignedByPoolColdKey', () => {
+    const coldKeyHex = Buffer.from(nacl.sign.keyPair().publicKey).toString('hex');
+    const otherKeyHex = Buffer.from(nacl.sign.keyPair().publicKey).toString('hex');
+    const poolId = getHash(coldKeyHex, 28);
+
+    it('accepts a verified key that hashes to the pool ID', () => {
+        expect(isSignedByPoolColdKey(poolId, [coldKeyHex])).toBe(true);
+    });
+
+    it('accepts 0x prefixes and upper-case hex on either side', () => {
+        expect(isSignedByPoolColdKey(`0x${poolId.toUpperCase()}`, [otherKeyHex, `0x${coldKeyHex}`])).toBe(true);
+    });
+
+    it('rejects when no verified key hashes to the pool ID', () => {
+        expect(isSignedByPoolColdKey(poolId, [otherKeyHex])).toBe(false);
+        expect(isSignedByPoolColdKey(poolId, [])).toBe(false);
     });
 });
