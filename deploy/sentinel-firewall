@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Restricts the ports Docker publishes (80 and 443) to Cloudflare's addresses.
+# Installed at /usr/local/sbin/sentinel-firewall and run by
+# sentinel-firewall.service after docker.service starts or restarts.
+#
+# ufw does not filter Docker-published ports: Docker's DNAT sends the traffic
+# through the FORWARD chain, ahead of ufw's rules. Docker's documented hook is
+# the DOCKER-USER chain, matched on the original destination port because by
+# then the destination has been rewritten to the container's port. Restricting
+# the match to DNAT-ed connections keeps containers' own outbound traffic to
+# ports 80 and 443 unaffected.
+#
+# The range files are written by server-setup.sh, one CIDR per line.
+set -euo pipefail
+
+RANGES_DIR="${SENTINEL_RANGES_DIR:-/etc/sentinel}"
+CHAIN="SENTINEL-CF"
+PORTS=(80 443)
+
+apply_family() {
+  local ipt="$1" restore="$2" file="$3" net
+  [ -s "$file" ] || { echo "sentinel-firewall: $file is missing or empty" >&2; return 1; }
+  "$ipt" -w -N DOCKER-USER 2>/dev/null || true
+  {
+    echo "*filter"
+    echo ":$CHAIN - [0:0]"
+    while IFS= read -r net || [ -n "$net" ]; do
+      [ -z "$net" ] || echo "-A $CHAIN -s $net -j RETURN"
+    done < "$file"
+    echo "-A $CHAIN -j DROP"
+    echo "COMMIT"
+  } | "$restore" --noflush -w
+  local port
+  for port in "${PORTS[@]}"; do
+    local rule=(-p tcp -m conntrack --ctstate DNAT --ctorigdstport "$port" --ctdir ORIGINAL -j "$CHAIN")
+    "$ipt" -w -C DOCKER-USER "${rule[@]}" 2>/dev/null || "$ipt" -w -I DOCKER-USER 1 "${rule[@]}"
+  done
+}
+
+apply_family iptables iptables-restore "$RANGES_DIR/cloudflare-ips-v4"
+
+if [ -s "$RANGES_DIR/cloudflare-ips-v6" ] && [ -n "$(ip -6 addr show scope global)" ]; then
+  apply_family ip6tables ip6tables-restore "$RANGES_DIR/cloudflare-ips-v6"
+fi
+echo "sentinel-firewall: ports ${PORTS[*]} restricted to Cloudflare ranges"

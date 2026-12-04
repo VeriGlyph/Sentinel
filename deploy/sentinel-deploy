@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+# Forced-command target for the deploy user. Installed root-owned at
+# /usr/local/bin/sentinel-deploy by server-setup.sh and invoked by sshd through
+# authorized_keys as: restrict,command="/usr/local/bin/sentinel-deploy"
+#
+# The only input is SSH_ORIGINAL_COMMAND, which must be exactly one commit SHA
+# (40 lowercase hex characters) that is an ancestor of origin/main.
+#
+# Steps: validate, lock, fetch, check ancestry, find the running db container by
+# its Compose labels, pg_dump backup, check out the SHA detached, pull the api
+# and frontend images, up -d, wait for the api container to report healthy and
+# for /health to answer through Traefik, record the SHA, then prune old backups
+# and images (keeping the new and the previous SHA's images, and the dump taken
+# before this deploy). Backups are pruned only after a deploy succeeds.
+#
+# After the api is healthy the script checks, on this host, that /health answers
+# over http and over https and that the certificate Traefik serves for $DOMAIN
+# has the same SHA-256 fingerprint as the origin certificate on disk, so a
+# fallback to Traefik's self-signed default certificate fails the deploy.
+#
+# If anything fails after the checkout begins, the previous SHA's checkout and
+# images are restored and the script exits non-zero. If the failed version ran
+# database migrations (the knex_migrations row count grew), the older api would
+# refuse to start against the newer schema, so rollback first stops the api and
+# restores the pre-deploy dump into a freshly created public schema, in one
+# transaction, discarding everything the database gained since that dump
+# (pg_restore --clean cannot do this: objects the migration added that depend on
+# existing tables block the drops, and objects it created survive). That is acceptable because Sentinel's
+# database is an index derived from chain data and re-ingests what it loses.
+# When no migration ran, rollback leaves the database alone.
+#
+# A dropped SSH connection does not stop the deploy or its rollback: SIGHUP is
+# ignored and tee keeps writing the log when its output pipe breaks. The waits
+# below are bounded so the whole run, rollback included, ends well inside the
+# 35-minute job timeouts of the workflows.
+#
+# Paths can be overridden for testing through SENTINEL_APP_DIR,
+# SENTINEL_REPO_DIR and SENTINEL_PROJECT. A forced SSH command cannot set
+# environment variables.
+set -euo pipefail
+shopt -s inherit_errexit
+
+APP_DIR="${SENTINEL_APP_DIR:-/opt/sentinel}"
+REPO_DIR="${SENTINEL_REPO_DIR:-$APP_DIR/repo}"
+PROJECT="${SENTINEL_PROJECT:-sentinel}"
+ENV_FILE="$APP_DIR/.env"
+BACKUP_DIR="$APP_DIR/backups"
+DEPLOYED_FILE="$APP_DIR/deployed-sha"
+LOG_FILE="$APP_DIR/deploy.log"
+LOCK_FILE="$APP_DIR/deploy.lock"
+export TLS_DIR="${TLS_DIR:-$APP_DIR/tls}"
+LOCK_WAIT=120
+PULL_TIMEOUT=420
+HEALTH_TIMEOUT=180
+EDGE_TIMEOUT=45
+KEEP_BACKUPS=7
+HTTP_PORT="${SENTINEL_HTTP_PORT:-80}"
+HTTPS_PORT="${SENTINEL_HTTPS_PORT:-443}"
+DB_USER=veriglyph
+DB_NAME=veriglyph_indexer
+
+SHA="${SSH_ORIGINAL_COMMAND-}"
+if [[ ${#SHA} -ne 40 || ! $SHA =~ ^[0-9a-f]{40}$ ]]; then
+  echo "refused: the argument must be exactly 40 lowercase hex characters" >&2
+  exit 2
+fi
+
+umask 077
+trap '' HUP
+mkdir -p "$BACKUP_DIR"
+exec > >(tee -p -a "$LOG_FILE") 2>&1
+log() { printf '%s sentinel-deploy %s\n' "$(date -u +%FT%TZ)" "$*"; }
+
+exec 9>"$LOCK_FILE"
+if ! flock -w "$LOCK_WAIT" 9; then
+  log "refused: another deploy held the lock for ${LOCK_WAIT}s"
+  exit 1
+fi
+
+TAG="$SHA"
+dc() {
+  SENTINEL_TAG="$TAG" docker compose --env-file "$ENV_FILE" -f "$REPO_DIR/deploy/compose.yml" "$@"
+}
+
+# Prints the id of the running db container, or nothing if there is none.
+# A docker error is fatal; only a confirmed absence returns an empty string.
+db_container() {
+  local ids
+  ids="$(docker ps -q \
+    --filter "label=com.docker.compose.project=$PROJECT" \
+    --filter "label=com.docker.compose.service=db" \
+    --filter status=running)"
+  if [[ $ids == *$'\n'* ]]; then
+    echo "more than one running db container for project $PROJECT" >&2
+    return 1
+  fi
+  printf '%s' "$ids"
+}
+
+# Prints the number of rows in knex_migrations (0 if the table does not exist).
+# Returns non-zero on any error or unexpected answer.
+migration_count() {
+  local cid="$1" has n
+  [ -n "$cid" ] || return 1
+  has="$(docker exec "$cid" psql -U "$DB_USER" -d "$DB_NAME" -tAc "select to_regclass('public.knex_migrations') is not null")" || return 1
+  case "$has" in
+    f) echo 0; return 0 ;;
+    t) ;;
+    *) return 1 ;;
+  esac
+  n="$(docker exec "$cid" psql -U "$DB_USER" -d "$DB_NAME" -tAc 'select count(*) from public.knex_migrations')" || return 1
+  [[ $n =~ ^[0-9]+$ ]] || return 1
+  echo "$n"
+}
+
+# Restores a dump into an empty public schema in a single transaction. The
+# schema is recreated as PostgreSQL 15 creates it (owned by pg_database_owner,
+# usage for everyone), and the dump recreates the tables owned by the app user.
+restore_dump() {
+  local cid="$1" dump="$2"
+  docker exec -i "$cid" sh -ec '
+    trap "rm -f /tmp/restore.sql" EXIT
+    pg_restore -f /tmp/restore.sql
+    {
+      echo "drop schema public cascade;"
+      echo "create schema public authorization pg_database_owner;"
+      echo "grant usage on schema public to public;"
+      echo "comment on schema public is '"'"'standard public schema'"'"';"
+      cat /tmp/restore.sql
+    } | psql -q -1 -v ON_ERROR_STOP=1 -U '"$DB_USER"' -d '"$DB_NAME"' >/dev/null
+  ' < "$dump"
+}
+
+check_edge() {
+  local deadline=$((SECONDS + EDGE_TIMEOUT)) want got
+  want="$(openssl x509 -in "$TLS_DIR/origin.pem" -noout -fingerprint -sha256)" || { log "cannot read $TLS_DIR/origin.pem"; return 1; }
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    got="$(timeout 10 openssl s_client -connect "127.0.0.1:$HTTPS_PORT" -servername "$DOMAIN" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)" || got=""
+    if [ -n "$got" ] && [ "$got" = "$want" ] \
+       && curl -fsk --max-time 5 --resolve "$DOMAIN:$HTTPS_PORT:127.0.0.1" "https://$DOMAIN:$HTTPS_PORT/health" >/dev/null \
+       && curl -fs --max-time 5 --resolve "$DOMAIN:$HTTP_PORT:127.0.0.1" "http://$DOMAIN:$HTTP_PORT/health" >/dev/null; then
+      return 0
+    fi
+    sleep 3
+  done
+  log "edge check failed for $DOMAIN within ${EDGE_TIMEOUT}s: /health over http or https, or the served certificate does not match $TLS_DIR/origin.pem"
+  return 1
+}
+
+wait_healthy() {
+  local deadline=$((SECONDS + HEALTH_TIMEOUT)) cid status
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    cid="$(dc ps -q api)"
+    if [ -n "$cid" ]; then
+      status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid")"
+      case "$status" in
+        healthy) check_edge; return ;;
+        unhealthy) log "api reported unhealthy"; return 1 ;;
+      esac
+    fi
+    sleep 3
+  done
+  log "api did not become healthy within ${HEALTH_TIMEOUT}s"
+  return 1
+}
+
+PREV=""
+if [ -s "$DEPLOYED_FILE" ]; then
+  PREV="$(head -c 40 "$DEPLOYED_FILE")"
+  [[ $PREV =~ ^[0-9a-f]{40}$ ]] || PREV=""
+fi
+ROLLBACK_ARMED=0
+UP_STARTED=0
+BACKUP=""
+MIG_BEFORE=""
+DOMAIN=""
+
+rollback() {
+  local cid after need_restore=0
+  if [ "$UP_STARTED" -eq 1 ]; then
+    dc stop api || true
+  fi
+  TAG="$PREV"
+  git -C "$REPO_DIR" checkout -q --detach -f "$PREV" || return 1
+  if [ "$UP_STARTED" -eq 1 ] && [ -n "$BACKUP" ]; then
+    dc up -d --wait db || return 1
+    cid="$(db_container)" || cid=""
+    if after="$(migration_count "$cid")" && [ "$after" -le "$MIG_BEFORE" ]; then
+      log "no migration ran; the database is left as it is"
+    else
+      need_restore=1
+      log "migrations changed or could not be read (before $MIG_BEFORE, now ${after:-unreadable}); restoring $BACKUP"
+    fi
+    if [ "$need_restore" -eq 1 ] && ! restore_dump "$cid" "$BACKUP"; then
+      log "LOUD: restoring $BACKUP failed. The api is stopped and the previous version was not started. Restore the dump by hand, then redeploy."
+      dc up -d --no-deps frontend traefik || true
+      return 1
+    fi
+  fi
+  dc up -d --remove-orphans && wait_healthy
+}
+
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  [ "$rc" -eq 0 ] && return 0
+  set +e
+  if [ "$ROLLBACK_ARMED" -eq 1 ]; then
+    if [ -n "$PREV" ]; then
+      log "deploy of $SHA failed (exit $rc); rolling back to $PREV"
+      if rollback; then
+        log "rolled back to $PREV"
+      else
+        log "rollback to $PREV failed; the stack needs attention"
+      fi
+    else
+      log "deploy of $SHA failed (exit $rc); there is no previous deploy to restore"
+    fi
+  else
+    log "deploy of $SHA refused or failed before any change (exit $rc)"
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+
+log "deploying $SHA (previous: ${PREV:-none})"
+
+[ -s "$ENV_FILE" ] || { log "missing $ENV_FILE"; exit 1; }
+[ -r "$TLS_DIR/origin.pem" ] && [ -s "$TLS_DIR/origin.pem" ] && [ -s "$TLS_DIR/origin.key" ] || { log "origin certificate missing or unreadable, or key missing, in $TLS_DIR"; exit 1; }
+DOMAIN="$(sed -n 's/^DOMAIN=//p' "$ENV_FILE" | tail -n 1 | tr -d "\"'")"
+[[ $DOMAIN =~ ^[a-z0-9.-]+$ ]] || { log "DOMAIN in $ENV_FILE is missing or invalid"; exit 1; }
+
+find "$BACKUP_DIR" -maxdepth 1 -name '*.partial' -delete
+
+git -C "$REPO_DIR" fetch --prune --quiet origin
+git -C "$REPO_DIR" cat-file -e "$SHA^{commit}" 2>/dev/null || { log "refused: $SHA is not a known commit"; exit 1; }
+if ! git -C "$REPO_DIR" merge-base --is-ancestor "$SHA" origin/main; then
+  log "refused: $SHA is not an ancestor of origin/main"
+  exit 1
+fi
+
+DBC="$(db_container)"
+if [ -n "$DBC" ]; then
+  MIG_BEFORE="$(migration_count "$DBC")"
+  BACKUP="$BACKUP_DIR/pre-${SHA:0:12}-$(date -u +%Y%m%dT%H%M%SZ).dump"
+  log "backing up the database to $BACKUP (migrations recorded: $MIG_BEFORE)"
+  docker exec "$DBC" pg_dump -U "$DB_USER" -Fc "$DB_NAME" > "$BACKUP.partial"
+  [ -s "$BACKUP.partial" ] || { log "the backup is empty"; exit 1; }
+  mv "$BACKUP.partial" "$BACKUP"
+else
+  log "WARNING: no running db container for project $PROJECT; NO BACKUP WAS TAKEN"
+fi
+
+ROLLBACK_ARMED=1
+git -C "$REPO_DIR" checkout -q --detach -f "$SHA"
+log "pulling images"
+( export SENTINEL_TAG="$TAG"; timeout "$PULL_TIMEOUT" docker compose --env-file "$ENV_FILE" -f "$REPO_DIR/deploy/compose.yml" pull --quiet api frontend )
+log "starting the stack"
+UP_STARTED=1
+dc up -d --remove-orphans
+wait_healthy
+
+printf '%s\n' "$SHA" > "$DEPLOYED_FILE.tmp"
+mv "$DEPLOYED_FILE.tmp" "$DEPLOYED_FILE"
+ROLLBACK_ARMED=0
+log "deployed $SHA"
+
+# Cleanup after a successful deploy never fails the deploy.
+{
+  find "$BACKUP_DIR" -maxdepth 1 -name '*.dump' -printf '%T@ %p\n' | sort -rn | tail -n +$((KEEP_BACKUPS + 1)) | cut -d' ' -f2- | xargs -r rm -f --
+  for repo in ghcr.io/veriglyph/sentinel-api ghcr.io/veriglyph/sentinel-frontend; do
+    docker image ls "$repo" --format '{{.Tag}}' | while read -r tag; do
+      if [ "$tag" != "$SHA" ] && [ "$tag" != "$PREV" ]; then
+        docker image rm "$repo:$tag" >/dev/null 2>&1 || true
+      fi
+    done
+  done
+  docker image prune -f >/dev/null
+} || log "cleanup after the deploy reported an error; ignored"
+log "done"
