@@ -71,7 +71,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const projectId = env.BLOCKFROST_PROJECT_ID;
   const network = env.BLOCKFROST_NETWORK as 'mainnet' | 'preprod' | 'preview' | undefined;
   const blockfrostRate = parseRateLimit(env.BLOCKFROST_RATE_LIMIT, 'BLOCKFROST_RATE_LIMIT');
-  const koiosRate = parseRateLimit(env.KOIOS_RATE_LIMIT, 'KOIOS_RATE_LIMIT');
 
   const blockfrost =
     projectId && network
@@ -95,7 +94,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
           apiKey: env.KOIOS_API_KEY || undefined,
           baseUrl: env.KOIOS_BASE_URL || undefined,
           startHeight: startHeight ? Number(startHeight) : undefined,
-          rateLimitPerSecond: koiosRate,
+          rateLimitPerSecond: parseRateLimit(env.KOIOS_RATE_LIMIT, 'KOIOS_RATE_LIMIT'),
           pageSize: parsePageSize(env.KOIOS_PAGE_SIZE, console.warn, 'KOIOS_PAGE_SIZE'),
         }
       : undefined;

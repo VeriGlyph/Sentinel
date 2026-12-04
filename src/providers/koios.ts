@@ -2,8 +2,14 @@ import { LabelItem, ProviderClient, SkipKnown, TxNotFoundError, TxPosition } fro
 
 type SupportedNetwork = 'mainnet' | 'preprod' | 'preview';
 
-/** Largest page the provider asks for; Koios serves at most 1000 rows per request (its default limit). */
-export const MAX_PAGE_SIZE = 1000;
+/** Rows Koios serves per request at most (public Koios silently caps a larger limit). */
+const LISTING_ROWS = 1000;
+
+/** Largest page the provider asks for: a listing request also reads one row of lookahead and one of lookbehind, which must fit in 1000. */
+export const MAX_PAGE_SIZE = LISTING_ROWS - 2;
+
+/** Split blocks whose resolved in-block order is kept in process. */
+const SPLIT_CACHE_LIMIT = 64;
 
 /** Hashes per POST: public Koios rejects request bodies over 5120 bytes with a 413, and 50 hashes fit. */
 const POST_CHUNK = 50;
@@ -29,6 +35,7 @@ export interface KoiosConfig {
 /** tx_by_metalabel row. */
 interface KoiosLabelRow {
   tx_hash: string;
+  block_hash?: string;
   block_height: number;
   absolute_slot: number;
 }
@@ -95,6 +102,8 @@ export class KoiosProvider implements ProviderClient {
   private readonly delayMs: number;
   private readonly backoffMs: number;
   private blockedUntil = 0;
+  /** In-block order of split blocks by block hash; a block's label-867 transactions never change for a given hash, and a rollback changes it. */
+  private readonly splitBlocks = new Map<string, { whole: KoiosLabelRow[]; index: Map<string, number> }>();
 
   constructor(config: KoiosConfig) {
     if (config.pageSize !== undefined && config.pageSize > MAX_PAGE_SIZE) {
@@ -252,19 +261,34 @@ export class KoiosProvider implements ProviderClient {
         continue;
       }
       // The block is cut by a page boundary: take it whole, order it, and keep the members whose position is on this page.
-      const whole = await this.requestArray<KoiosLabelRow>(
-        `/tx_by_metalabel?_label=${this.config.metadataKey}&block_height=eq.${height}&limit=${MAX_PAGE_SIZE}`
-      );
-      const index = await this.blockIndexes(whole.map((r) => r.tx_hash), indexes);
+      const blockHash = group[0].block_hash;
+      let cached = blockHash ? this.splitBlocks.get(blockHash) : undefined;
+      if (!cached) {
+        const fetched = await this.requestArray<KoiosLabelRow>(
+          `/tx_by_metalabel?_label=${this.config.metadataKey}&block_height=eq.${height}&limit=${LISTING_ROWS}`
+        );
+        const index = await this.blockIndexes(fetched.map((r) => r.tx_hash), new Map());
+        cached = { whole: fetched, index };
+      }
+      const whole = cached.whole;
+      for (const [h, i] of cached.index) indexes.set(h, i);
+      const index = cached.index;
       const byIndex = [...whole].sort((a, b) => sign * (index.get(a.tx_hash.toLowerCase())! - index.get(b.tx_hash.toLowerCase())!));
       const hashOrder = [...whole].sort(byHash);
       const firstAt = hashOrder.findIndex((r) => r.tx_hash === group[0].tx_hash);
       const consistent =
-        firstAt >= 0 && group.every((r, i) => hashOrder[firstAt + i]?.tx_hash === r.tx_hash) && whole.length < MAX_PAGE_SIZE;
-      if (!consistent) throw lagError('block listing', group[0].tx_hash);
+        firstAt >= 0 && group.every((r, i) => hashOrder[firstAt + i]?.tx_hash === r.tx_hash) && whole.length < LISTING_ROWS;
+      if (!consistent) {
+        if (blockHash) this.splitBlocks.delete(blockHash);
+        throw lagError('block listing', group[0].tx_hash);
+      }
       const groupStart = offset + start - firstAt;
       const mine = byIndex.filter((_, rank) => groupStart + rank >= offset && groupStart + rank < offset + count);
       if (mine.length !== group.length) throw lagError('block listing', group[0].tx_hash);
+      if (blockHash && !this.splitBlocks.has(blockHash)) {
+        this.splitBlocks.set(blockHash, cached);
+        if (this.splitBlocks.size > SPLIT_CACHE_LIMIT) this.splitBlocks.delete(this.splitBlocks.keys().next().value as string);
+      }
       out.push(...mine);
     }
     return out;

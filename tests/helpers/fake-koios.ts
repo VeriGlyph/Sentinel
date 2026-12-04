@@ -50,7 +50,7 @@ export function fakeKoios(scripts: Record<string, unknown> = {}) {
       const offset = Number(q.get('offset') ?? 0);
       const limit = Number(q.get('limit') ?? 1000);
       return json(
-        rows.slice(offset, offset + limit).map((r) => ({ tx_hash: r.hash, block_hash: 'b', block_height: r.height, epoch_no: 1, absolute_slot: r.slot, tx_timestamp: 0 }))
+        rows.slice(offset, offset + limit).map((r) => ({ tx_hash: r.hash, block_hash: `block-${r.height}-${r.slot}`, block_height: r.height, epoch_no: 1, absolute_slot: r.slot, tx_timestamp: 0 }))
       );
     }
     if (method === 'POST' && path === '/tx_metadata') {

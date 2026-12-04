@@ -51,6 +51,9 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ BLOCKFROST_RATE_LIMIT: raw })).toThrow(/BLOCKFROST_RATE_LIMIT/);
     expect(() => loadConfig({ PROVIDER: 'koios', KOIOS_NETWORK: 'preprod', KOIOS_RATE_LIMIT: raw })).toThrow(/KOIOS_RATE_LIMIT/);
   });
+  it('ignores Koios settings unless PROVIDER=koios', () => {
+    expect(() => loadConfig({ KOIOS_RATE_LIMIT: '0', KOIOS_NETWORK: 'bad' })).not.toThrow();
+  });
   it('names the Koios variable when its page size is unusable', () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     loadConfig({ PROVIDER: 'koios', KOIOS_NETWORK: 'preprod', KOIOS_PAGE_SIZE: 'x' });

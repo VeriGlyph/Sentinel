@@ -129,7 +129,7 @@ describe('KoiosProvider over a stubbed Koios', () => {
   it('honours a base URL override and clamps the page size with a warning', async () => {
     const warn = jest.fn();
     const p = new KoiosProvider({ network: 'mainnet', metadataKey: 867, pageSize: 5000, warn });
-    expect(p.getPageSize()).toBe(1000);
+    expect(p.getPageSize()).toBe(998);
     expect(warn).toHaveBeenCalledTimes(1);
     const seen: string[] = [];
     global.fetch = (async (u: unknown) => {
@@ -194,6 +194,28 @@ describe('KoiosProvider robustness', () => {
       for (let page = 1; page <= 6; page++) all.push(...(await p.listPage(page, order, size)).map((i) => i.txHash));
       expect(all).toEqual(order === 'asc' ? expected : [...expected].reverse());
     }
+  });
+
+  it('clamps the page size to 998 so the lookahead rows fit in 1000, naming the variable', () => {
+    const warn = jest.fn();
+    const p = new KoiosProvider({ network: 'preprod', metadataKey: 867, pageSize: 999, warn });
+    expect(p.getPageSize()).toBe(998);
+    expect(warn.mock.calls[0][0]).toMatch(/998.*KOIOS_PAGE_SIZE/);
+  });
+
+  it('serves the order of a split block from memory on the next poll', async () => {
+    // newest five are 5 single blocks' worth; the 5th and 6th newest share block 2000
+    add(1, { n: 1 }, 1990, 0);
+    k.add({ hash: 'ff' + hash(2).slice(2), height: 2000, slot: 1, index: 0, json: { n: 2 } });
+    k.add({ hash: '00' + hash(3).slice(2), height: 2000, slot: 1, index: 1, json: { n: 3 } });
+    for (let i = 4; i <= 7; i++) add(i, { n: i }, 2000 + i, 0);
+    const known = async (h: string[]) => new Set(h);
+    const first = await provider.listPage(1, 'desc', 5, known);
+    expect(first).toHaveLength(5);
+    expect(k.requests.some((r) => r.includes('block_height=eq.2000'))).toBe(true);
+    k.requests.length = 0;
+    await provider.listPage(1, 'desc', 5, known);
+    expect(k.requests).toHaveLength(1);
   });
 
   it('splits every POST into at most 50 hashes', async () => {
