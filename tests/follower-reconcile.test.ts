@@ -13,6 +13,7 @@ function fakeProvider(pageSize = 3) {
   const provider: ProviderClient = {
     name: 'fake',
     getPageSize: () => pageSize,
+    getTip: async () => ({ height: 0, slot: 0 }),
     async listPage(page, order, count) {
       calls.push(`${order}:${page}:${count}`);
       onList?.(page, order);
