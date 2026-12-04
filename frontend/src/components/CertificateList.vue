@@ -65,7 +65,7 @@ interface Certificate {
   id: string;
   txHash: string;
   certificateType?: string;
-  status: 'valid' | 'invalid' | 'unparsed';
+  status: 'valid' | 'invalid' | 'unparsed' | 'rolled_back';
   provider: string;
   observedAt: string;
   scopeId?: string;
@@ -101,11 +101,12 @@ const headers = [
   { title: 'Details', key: 'actions', sortable: false },
 ];
 
-const statusOptions = ['valid', 'invalid', 'unparsed'];
+const statusOptions = ['valid', 'invalid', 'unparsed', 'rolled_back'];
 
 const statusColor = (status: Certificate['status']) => {
   if (status === 'valid') return 'green';
   if (status === 'invalid') return 'red';
+  if (status === 'rolled_back') return 'orange';
   return 'grey';
 };
 

@@ -1,9 +1,19 @@
-import { LabelItem, ProviderCheckpoint, ProviderClient, ProviderEvent } from '../providers/provider';
-import { ingestProviderEvents, NativeScriptResolver } from './certificate-ingestion';
+import { CertificateRecord } from '../models/certificate';
+import { LabelItem, ProviderCheckpoint, ProviderClient, ProviderEvent, TxNotFoundError, TxPosition } from '../providers/provider';
+import { ingestProviderEvents, NativeScriptResolver, scopeIdOfEvent } from './certificate-ingestion';
+import { applyScopeChange, ScopeChange, ScriptUnavailableError } from './rejudge';
 import { InMemoryCertificateStore } from './certificate-service';
 import { PgCertificateStore } from './db';
 
 type Store = InMemoryCertificateStore | PgCertificateStore;
+
+/** A "not found" retires a row only when the tip is at least this many blocks and slots (15 minutes) past it. */
+const MIN_BLOCKS_BEHIND_TIP = 10;
+const MIN_SLOTS_BEHIND_TIP = 900;
+const MAX_WINDOW_PAGES = 100;
+const INDEX_LOOKUPS_PER_RUN = 50;
+/** A row the index fill could not place is left alone for this many runs. */
+const INDEX_RETRY_RUNS = 24;
 
 export interface FollowerOptions {
   /** Transactions below this block height are not ingested. Unset or 0 disables the filter. */
@@ -17,6 +27,16 @@ export interface FollowerOptions {
   reconcileIntervalMs?: number;
   /** Items per page of the reconciliation sweep. Default 100. */
   sweepCount?: number;
+  /** Stored rows within this many blocks of the provider's tip are checked for rollbacks. Default 2160 (the security parameter k). */
+  rollbackWindowBlocks?: number;
+  /** The rollback check retires nothing when more rows than this are missing from the listing at once, which points at a faulty listing. Default 10. */
+  maxRollbackCandidates?: number;
+  /** How often the rollback check runs. Default one hour; 0 disables it. */
+  rollbackCheckIntervalMs?: number;
+  /** A candidate for retirement must stay missing for this long, across two checks, before it is retired. Default 15 minutes. */
+  rollbackConfirmMs?: number;
+  /** Position lookups the rollback check may make per run for valid rows inside the window; the rest wait for the next run. Default 200. */
+  maxPositionLookups?: number;
   now?: () => number;
   /** Called after a step that ingested or moved the cursor, so a restart resumes there. */
   saveCheckpoint?: (checkpoint: ProviderCheckpoint) => Promise<void>;
@@ -56,6 +76,21 @@ export class Follower {
   private readonly maxTipPages: number;
   private readonly reconcileIntervalMs: number;
   private readonly sweepCount: number;
+  private readonly rollbackWindowBlocks: number;
+  private readonly maxRollbackCandidates: number;
+  private readonly maxPositionLookups: number;
+  private readonly rollbackCheckIntervalMs: number;
+  private readonly rollbackConfirmMs: number;
+  private lastRollbackCheck: number | undefined;
+  /** Rows that passed every guard once, by row id, with the time it first happened. Forgotten on restart, which only delays retirement. */
+  private readonly pendingRetirements = new Map<string, number>();
+  private checkRuns = 0;
+  /** The last row the lazy block index fill looked at, so the next run goes on from there. */
+  private indexCursor: { height: number; id: string } | undefined;
+  /** Rows the index fill could not place, by row id, until the check run number after which they are tried again. */
+  private readonly indexSkipUntil = new Map<string, number>();
+  /** Where the next rollback check resumes through the window rows, when it cannot look up all of them. */
+  private lookupOffset = 0;
   private readonly now: () => number;
   private lastReconcile: number | undefined;
 
@@ -70,6 +105,11 @@ export class Follower {
     this.maxTipPages = options.maxTipPages ?? 20;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 3_600_000;
     this.sweepCount = options.sweepCount ?? 100;
+    this.rollbackWindowBlocks = options.rollbackWindowBlocks ?? 2160;
+    this.maxRollbackCandidates = options.maxRollbackCandidates ?? 10;
+    this.maxPositionLookups = options.maxPositionLookups ?? 200;
+    this.rollbackCheckIntervalMs = options.rollbackCheckIntervalMs ?? 3_600_000;
+    this.rollbackConfirmMs = options.rollbackConfirmMs ?? 900_000;
     this.now = options.now ?? Date.now;
   }
 
@@ -77,7 +117,20 @@ export class Follower {
     return this.mode;
   }
 
+  /**
+   * One poll. The rollback check runs on its own schedule after it, also when the poll failed, so a tip walk
+   * that cannot finish does not leave a reverted registration in service.
+   */
   async step(): Promise<StepResult> {
+    const starting = this.mode === 'start';
+    try {
+      return await this.poll();
+    } finally {
+      if (!starting) await this.rollbackCheckIfDue();
+    }
+  }
+
+  private async poll(): Promise<StepResult> {
     if (this.mode === 'start') {
       // A store that already holds the newest item is caught up: resume at the tip without walking history.
       const newest = await this.list(1, 'desc', this.tipCount, true);
@@ -132,6 +185,7 @@ export class Follower {
       txHash: pos.txHash,
       blockHeight: pos.blockHeight,
       slot: pos.slot,
+      blockIndex: pos.blockIndex,
       provider: this.provider.name,
       metadataKey: item.metadataKey,
       payload: item.payload,
@@ -142,8 +196,30 @@ export class Follower {
 
   private async ingest(events: ProviderEvent[]) {
     if (!events.length) return;
+    const options = { nativeScriptResolver: this.options.nativeScriptResolver };
     try {
-      await ingestProviderEvents(events, this.store, { nativeScriptResolver: this.options.nativeScriptResolver });
+      // A transaction that was rolled back and is on chain again is not new: the registrations after it were
+      // judged without it, so its scope is judged again from its position on.
+      const back = await this.store.getRolledBackTxHashes(events.map((e) => e.txHash));
+      const plain = events.filter((e) => !back.has(e.txHash));
+      await ingestProviderEvents(plain, this.store, options);
+      const byScope = new Map<string, ProviderEvent[]>();
+      const scopeless: ProviderEvent[] = [];
+      for (const e of events.filter((e) => back.has(e.txHash))) {
+        const scopeId = scopeIdOfEvent(e);
+        if (!scopeId) scopeless.push(e);
+        else byScope.set(scopeId, [...(byScope.get(scopeId) ?? []), e]);
+      }
+      await ingestProviderEvents(scopeless, this.store, options);
+      for (const [scopeId, additions] of byScope) {
+        try {
+          await applyScopeChange(this.store, { additions }, scopeId, { ...options, lookup: (h) => this.provider.fetchTx(h) });
+          this.options.log?.('re-included registrations judged again', { scopeId, count: additions.length });
+        } catch (err) {
+          if (!(err instanceof ScriptUnavailableError)) throw err;
+          (this.options.warn ?? this.options.log)?.('a native script could not be fetched; the re-included registrations stay out of service for now', { scopeId });
+        }
+      }
     } finally {
       // Stored, or the step failed and the next one starts from a fresh listing.
       for (const e of events) this.positions.delete(e.txHash);
@@ -251,32 +327,45 @@ export class Follower {
   /**
    * Lists the whole label oldest first and ingests any transaction not yet stored or remembered. Such a
    * transaction was missed by the tip walk, so it is ingested out of chain order; sequence rules that depend
-   * on order are not re-evaluated.
+   * on order are not re-evaluated, except for a transaction that was rolled back and is listed again, whose
+   * scope is judged again.
    */
   private async reconcile(): Promise<number> {
+    const warn = this.options.warn ?? this.options.log;
     const missed: { event: ProviderEvent; index: number }[] = [];
     let lastKnown = -1;
     let index = 0;
-    for (let page = 1; ; page++) {
-      const items = await this.list(page, 'asc', this.sweepCount);
-      if (!items.length) break;
-      const known = await this.known(items);
-      for (const item of items) {
-        if (known.has(item.txHash)) lastKnown = index;
-        else {
-          const event = await this.toEvent(item);
-          if (event) missed.push({ event, index });
+    try {
+      for (let page = 1; ; page++) {
+        const items = await this.list(page, 'asc', this.sweepCount);
+        if (!items.length) break;
+        const known = await this.known(items);
+        for (const item of items) {
+          if (known.has(item.txHash)) lastKnown = index;
+          else {
+            try {
+              const event = await this.toEvent(item);
+              if (event) missed.push({ event, index });
+            } catch (err) {
+              // Listed, yet the provider cannot place it: leave it for a later sweep rather than abort this one.
+              if (!(err instanceof TxNotFoundError)) throw err;
+              warn?.('a listed registration was not found by the position lookup; skipping it', { txHash: item.txHash });
+            }
+          }
+          index++;
         }
-        index++;
+        if (items.length < this.sweepCount) break;
       }
-      if (items.length < this.sweepCount) break;
+    } catch (err) {
+      for (const m of missed) this.positions.delete(m.event.txHash);
+      throw err;
     }
     if (!missed.length) return 0;
     // One that is older than something already stored was missed by the tip walk and is ingested out of chain
     // order; one newer than everything stored is simply new and is ingested in order.
     const outOfOrder = missed.filter((m) => m.index < lastKnown).map((m) => m.event.txHash);
     if (outOfOrder.length) {
-      (this.options.warn ?? this.options.log)?.('reconciliation found registrations older than stored ones; ingesting them out of chain order', {
+      warn?.('reconciliation found registrations older than stored ones; ingesting them out of chain order', {
         count: outOfOrder.length,
         txHashes: outOfOrder,
       });
@@ -286,5 +375,241 @@ export class Follower {
     }
     await this.ingest(missed.map((m) => m.event));
     return missed.length;
+  }
+
+  /** A failing check is logged and retried at the next interval. */
+  private async rollbackCheckIfDue(): Promise<void> {
+    if (this.rollbackCheckIntervalMs <= 0) return;
+    const sinceLast = this.lastRollbackCheck === undefined ? Infinity : this.now() - this.lastRollbackCheck;
+    // A candidate waiting for its second look is checked again at the first poll after the confirmation delay.
+    const confirming = this.pendingRetirements.size > 0 && sinceLast >= this.rollbackConfirmMs;
+    if (sinceLast < this.rollbackCheckIntervalMs && !confirming) return;
+    const startedAt = this.now();
+    this.lastRollbackCheck = startedAt;
+    try {
+      await this.rollbackCheck(startedAt);
+    } catch (err) {
+      (this.options.warn ?? this.options.log)?.('rollback check failed; retrying at the next interval', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /**
+   * Looks for stored registrations whose transaction has left the chain, and for ones that moved.
+   *
+   * The window is measured from the provider's tip, never from what is stored, so a provider that has lost its
+   * data cannot make the window slide back over history. The listing is read newest first, only as deep as the
+   * window, and counts for nothing unless it plausibly shows the chain: it must not be empty while rows are
+   * stored, and it must show all but a few of the stored rows inside the window. A row the listing did not show
+   * is a candidate, and the provider has the last word: a "not found" answer retires it only when its block is
+   * well behind the tip and a lookup of a listed row has just worked; a position means the listing glitched
+   * and the row stays. Rows outside the window are never retired.
+   *
+   * Valid rows inside the window have their position refreshed (a transaction re-included in another block
+   * keeps its hash), at most `maxPositionLookups` per run, and rows stored without a block index are asked for
+   * it, at most 50 per run. A change in one scope never stops the others.
+   */
+  private async rollbackCheck(startedAt: number): Promise<void> {
+    const warn = this.options.warn ?? this.options.log;
+    const inService = await this.store.countInService();
+    if (!inService) return;
+    this.checkRuns++;
+    const tip = await this.provider.getTip();
+    const nominalFloor = tip.height - this.rollbackWindowBlocks;
+    // With no stored row inside the window there is nothing to judge, and the listing is not walked.
+    const anyInWindow = (await this.store.getCertificatesFromHeight(nominalFloor)).length > 0;
+    const { listed, floor } = anyInWindow ? await this.listNewestWindow(nominalFloor, warn) : { listed: new Set<string>(), floor: nominalFloor };
+    const windowRows = await this.store.getCertificatesFromHeight(floor);
+    if (anyInWindow && listed.size === 0) {
+      warn?.('the provider listed no registrations although some are stored; retiring none', { stored: inService });
+    }
+    const candidates = windowRows.filter((r) => !listed.has(r.txHash));
+    const retireAllowed = listed.size > 0 && candidates.length <= this.maxRollbackCandidates;
+    if (listed.size > 0 && !retireAllowed) {
+      warn?.('more registrations are missing from the listing than the candidate cap; retiring none', {
+        candidates: candidates.length,
+        cap: this.maxRollbackCandidates,
+        txHashes: candidates.map((c) => c.txHash),
+      });
+    }
+
+    const changes = new Map<string, ScopeChange>();
+    const scopeless: { retire: string[]; moves: { row: CertificateRecord; to: TxPosition }[] } = { retire: [], moves: [] };
+    const change = (scopeId: string) => {
+      let c = changes.get(scopeId);
+      if (!c) changes.set(scopeId, (c = { retire: new Set(), moves: new Map() }));
+      return c;
+    };
+    const moved = (row: CertificateRecord, to: TxPosition) => {
+      if (row.scopeId) change(row.scopeId).moves!.set(row.id, to);
+      else scopeless.moves.push({ row, to });
+    };
+    const differs = (row: CertificateRecord, to: TxPosition) =>
+      to.blockHeight !== row.blockHeight || to.slot !== row.slot || (to.blockIndex !== undefined && to.blockIndex !== row.blockIndex);
+
+    // Rows to ask about, besides the candidates: valid rows in the window (a rotating share of them), and
+    // rows that have no block index yet.
+    const candidateIds = new Set(candidates.map((c) => c.id));
+    const valid = windowRows.filter((r) => r.status === 'valid' && !candidateIds.has(r.id));
+    const take = Math.min(this.maxPositionLookups, valid.length);
+    const share = Array.from({ length: take }, (_, i) => valid[(this.lookupOffset + i) % valid.length]);
+    this.lookupOffset = valid.length ? (this.lookupOffset + take) % valid.length : 0;
+    const missing = await this.nextMissingIndexRows(candidateIds);
+    const missingIds = new Set(missing.map((r) => r.id));
+    const asked = new Map<string, CertificateRecord>();
+    for (const r of [...share, ...missing]) asked.set(r.id, r);
+
+    // Whether a lookup of a listed row worked in this run: the evidence that lookups against this provider are sound.
+    let proven = false;
+    for (const row of asked.values()) {
+      let placed = false;
+      try {
+        const to = await this.provider.fetchTx(row.txHash);
+        if (listed.has(row.txHash)) proven = true;
+        placed = to.blockIndex !== undefined;
+        if (differs(row, to)) moved(row, to);
+      } catch (err) {
+        if (err instanceof TxNotFoundError) {
+          if (listed.has(row.txHash)) warn?.('a listed registration was not found by the position lookup; keeping it', { txHash: row.txHash });
+        } else {
+          warn?.('could not look up a stored registration; leaving it for the next run', {
+            txHash: row.txHash,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      if (missingIds.has(row.id) && !placed) this.indexSkipUntil.set(row.id, this.checkRuns + INDEX_RETRY_RUNS);
+    }
+    if (retireAllowed && candidates.length && !proven) {
+      // Show that lookups work against this provider, at the newest hash its listing returned (stored or not,
+      // inside the window or not), before believing a "not found".
+      try {
+        await this.provider.fetchTx([...listed][0]);
+        proven = true;
+      } catch {
+        // Lookups are not trustworthy this run.
+      }
+    }
+
+    const ready = new Set<string>();
+    if (retireAllowed) {
+      for (const row of candidates) {
+        try {
+          const to = await this.provider.fetchTx(row.txHash);
+          if (differs(row, to)) moved(row, to); // the listing glitched; the row stays
+        } catch (err) {
+          if (!(err instanceof TxNotFoundError)) {
+            warn?.('could not look up a stored registration; leaving it for the next run', {
+              txHash: row.txHash,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            continue;
+          }
+          // The tip must be well past the row, and a lookup of a listed row must have worked in this check, which
+          // shows that lookups against this provider answer. The two confirmations, far enough apart that one
+          // lagging backend cannot answer both, cover a backend that is behind the one the tip came from.
+          const deepEnough = tip.height >= row.blockHeight + MIN_BLOCKS_BEHIND_TIP && tip.slot >= row.slot + MIN_SLOTS_BEHIND_TIP;
+          if (!deepEnough || !proven) {
+            warn?.('a stored registration is not found, but there is not enough evidence or depth to retire it', { txHash: row.txHash });
+            continue;
+          }
+          ready.add(row.id);
+          const first = this.pendingRetirements.get(row.id);
+          if (first === undefined) {
+            this.pendingRetirements.set(row.id, startedAt);
+            warn?.('a stored registration is not on chain; it is retired if it is still missing at the next check', { txHash: row.txHash });
+          } else if (startedAt - first >= this.rollbackConfirmMs) {
+            if (row.scopeId) change(row.scopeId).retire!.add(row.id);
+            else scopeless.retire.push(row.id);
+          }
+        }
+      }
+    }
+    for (const id of [...this.pendingRetirements.keys()]) if (!ready.has(id)) this.pendingRetirements.delete(id);
+
+    const retired: string[] = [];
+    let rejudged = 0;
+    if (scopeless.retire.length) {
+      await this.store.markRolledBack(scopeless.retire);
+      retired.push(...scopeless.retire);
+      for (const id of scopeless.retire) this.pendingRetirements.delete(id);
+    }
+    for (const m of scopeless.moves) await this.store.updatePosition(m.row.id, m.to.blockHeight, m.to.slot, m.to.blockIndex ?? m.row.blockIndex);
+    for (const [scopeId, c] of changes) {
+      try {
+        const result = await applyScopeChange(this.store, c, scopeId, {
+          nativeScriptResolver: this.options.nativeScriptResolver,
+          lookup: (h) => this.provider.fetchTx(h),
+        });
+        retired.push(...(c.retire ?? []));
+        for (const id of c.retire ?? []) this.pendingRetirements.delete(id);
+        rejudged += result.rejudged;
+      } catch (err) {
+        warn?.('could not apply a rollback change to a scope; it stays as it was until the next run', {
+          scopeId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (retired.length) warn?.('registrations are no longer on chain and were taken out of service', { count: retired.length, ids: retired });
+    if (changes.size || scopeless.moves.length) {
+      this.options.log?.('rollback check applied', { retired: retired.length, rejudged, moved: scopeless.moves.length });
+    }
+  }
+
+  /** Rows without a block index, from where the last run stopped, leaving out those that recently could not be placed. */
+  private async nextMissingIndexRows(exclude: Set<string>): Promise<CertificateRecord[]> {
+    const all = (await this.store.getRowsMissingBlockIndex(5000))
+      .filter((r) => !exclude.has(r.id) && (this.indexSkipUntil.get(r.id) ?? 0) <= this.checkRuns)
+      .sort((a, b) => a.blockHeight - b.blockHeight || (a.id < b.id ? -1 : 1));
+    const cursor = this.indexCursor;
+    const after = cursor ? all.filter((r) => r.blockHeight > cursor.height || (r.blockHeight === cursor.height && r.id > cursor.id)) : all;
+    const picked = [...after, ...all.filter((r) => !after.includes(r))].slice(0, INDEX_LOOKUPS_PER_RUN);
+    if (picked.length) this.indexCursor = { height: picked[picked.length - 1].blockHeight, id: picked[picked.length - 1].id };
+    for (const [id, until] of this.indexSkipUntil) if (until <= this.checkRuns) this.indexSkipUntil.delete(id);
+    return picked;
+  }
+
+  /**
+   * Hashes of the registrations the provider lists, newest first, down to the window boundary: it stops at a
+   * page whose items are all stored (or remembered) and below `floor`, or at the end of the listing. When the
+   * listing cannot go that deep (a page bound, or a provider's own scan limit) the deepest height reached
+   * stands in for the floor in this run, so only rows above it are judged.
+   */
+  private async listNewestWindow(
+    floor: number,
+    warn?: (msg: string, info?: Record<string, unknown>) => void
+  ): Promise<{ listed: Set<string>; floor: number }> {
+    const listed = new Set<string>();
+    let deepest: number | undefined;
+    let stopped: string | undefined;
+    for (let page = 1; page <= MAX_WINDOW_PAGES + 1; page++) {
+      if (page > MAX_WINDOW_PAGES) {
+        stopped = `the listing is deeper than ${MAX_WINDOW_PAGES} pages`;
+        break;
+      }
+      let items: LabelItem[];
+      try {
+        items = await this.list(page, 'desc', this.sweepCount, true);
+      } catch (err) {
+        // A provider that refuses to scan this deep (Demeter answers 400 past 3000 items) has still shown the newest rows.
+        if (page > 1 && (err as { status?: number })?.status === 400) {
+          stopped = 'the provider refused a deeper page';
+          break;
+        }
+        throw err;
+      }
+      for (const item of items) listed.add(item.txHash);
+      if (items.length < this.sweepCount) return { listed, floor };
+      const stored = new Map((await this.store.getCertificatesByTxHashes(items.map((i) => i.txHash))).map((r) => [r.txHash, r.blockHeight]));
+      const heights = items.map((i) => i.blockHeight ?? stored.get(i.txHash));
+      for (const height of heights) if (height !== undefined) deepest = Math.min(deepest ?? height, height);
+      const allBelow = items.every((i, n) => (heights[n] !== undefined ? heights[n]! < floor : this.remembered.has(i.txHash)));
+      if (allBelow) return { listed, floor };
+    }
+    if (deepest === undefined) throw new Error(`${stopped}, and no listed registration has a known height`);
+    warn?.('the listing stopped before the rollback window; judging only the rows above the depth it reached', { reason: stopped, depth: deepest, floor });
+    return { listed, floor: Math.max(floor, deepest + 1) };
   }
 }

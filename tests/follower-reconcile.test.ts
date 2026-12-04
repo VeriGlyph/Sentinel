@@ -41,7 +41,7 @@ async function caughtUp(count: number, opts: ConstructorParameters<typeof Follow
   const f = fakeProvider();
   const store = new InMemoryCertificateStore();
   for (let i = 1; i <= count; i++) f.items.push(h(i));
-  const follower = new Follower(f.provider, store, { reconcileIntervalMs: 0, ...opts });
+  const follower = new Follower(f.provider, store, { reconcileIntervalMs: 0, rollbackCheckIntervalMs: 0, ...opts });
   for (let i = 0; i < 5; i++) if ((await follower.step()).atTip) break;
   return { f, store, follower };
 }
@@ -95,7 +95,7 @@ describe('reconciliation sweep', () => {
   it('ingests an unknown transaction hidden below a known page, and logs that it came out of order', async () => {
     let clock = 0;
     const warn = jest.fn();
-    const { f, store, follower } = await caughtUp(9, { reconcileIntervalMs: 1000, now: () => clock, warn });
+    const { f, store, follower } = await caughtUp(9, { reconcileIntervalMs: 1000, rollbackCheckIntervalMs: 0, now: () => clock, warn });
     f.items.splice(1, 0, h(100)); // a transaction that appears deep in the history, never in the newest page
     clock = 500;
     await follower.step();
@@ -115,7 +115,7 @@ describe('reconciliation sweep', () => {
   it('sweeps once at the first tip step after a restart that found the store caught up', async () => {
     const { f, store } = await caughtUp(5);
     f.calls.length = 0;
-    const restarted = new Follower(f.provider, store, { reconcileIntervalMs: 3_600_000 });
+    const restarted = new Follower(f.provider, store, { reconcileIntervalMs: 3_600_000, rollbackCheckIntervalMs: 0 });
     await restarted.step(); // start probe
     expect(f.calls).toEqual(['desc:1:5']);
     f.calls.length = 0;
@@ -129,7 +129,7 @@ describe('reconciliation sweep', () => {
   it('does not sweep right after a backfill, which just listed everything', async () => {
     const f = fakeProvider();
     for (let i = 1; i <= 7; i++) f.items.push(h(i));
-    const follower = new Follower(f.provider, new InMemoryCertificateStore(), { reconcileIntervalMs: 3_600_000 });
+    const follower = new Follower(f.provider, new InMemoryCertificateStore(), { reconcileIntervalMs: 3_600_000, rollbackCheckIntervalMs: 0 });
     for (let i = 0; i < 4; i++) await follower.step();
     f.calls.length = 0;
     await follower.step();
@@ -188,7 +188,7 @@ describe('hand-over and sweep failures', () => {
     }
     for (let i = 13; i <= total; i++) f.items.push(h(i));
     let clock = 0;
-    const follower = new Follower(f.provider, store, { maxTipPages: 2, reconcileIntervalMs: 3_600_000, now: () => clock }, { cursor });
+    const follower = new Follower(f.provider, store, { maxTipPages: 2, reconcileIntervalMs: 3_600_000, rollbackCheckIntervalMs: 0, now: () => clock }, { cursor });
     let steps = 0;
     for (; steps < 60; steps++) {
       const r = await follower.step();
@@ -212,7 +212,7 @@ describe('hand-over and sweep failures', () => {
   it('sweeps after the tip walk, and a failing sweep neither blocks new registrations nor repeats every poll', async () => {
     let clock = 0;
     const warn = jest.fn();
-    const { f, store, follower } = await caughtUp(6, { reconcileIntervalMs: 1000, now: () => clock, warn });
+    const { f, store, follower } = await caughtUp(6, { reconcileIntervalMs: 1000, rollbackCheckIntervalMs: 0, now: () => clock, warn });
     const realFetch = f.provider.fetchTx;
     f.provider.fetchTx = async (t) => {
       if (t === h(99)) throw Object.assign(new Error('Blockfrost error 404'), { status: 404 });
@@ -238,7 +238,7 @@ describe('hand-over and sweep failures', () => {
     let clock = 0;
     const warn = jest.fn();
     const log = jest.fn();
-    const { f, follower } = await caughtUp(6, { reconcileIntervalMs: 1000, now: () => clock, warn, log });
+    const { f, follower } = await caughtUp(6, { reconcileIntervalMs: 1000, rollbackCheckIntervalMs: 0, now: () => clock, warn, log });
     f.items.splice(2, 0, h(98)); // older than stored items
     f.items.push(h(99)); // newer than everything stored; the tip walk would find it too, so hide it from the desc listing
     f.shape((page, order, result) => (order === 'desc' ? result.filter((i) => i.txHash !== h(99)) : result));

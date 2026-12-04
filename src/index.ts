@@ -1,7 +1,7 @@
 import cors from 'cors';
 import express from 'express';
 import pino from 'pino';
-import { loadConfig } from './config';
+import { loadConfig, parseConfirmMs, parseCount } from './config';
 import { BlockfrostProvider } from './providers/blockfrost';
 import { KoiosProvider } from './providers/koios';
 import { ProviderCheckpoint, ProviderClient } from './providers/provider';
@@ -99,6 +99,11 @@ async function main() {
           startHeight,
           nativeScriptResolver: provider,
           reconcileIntervalMs,
+          rollbackCheckIntervalMs: parseCount('ROLLBACK_CHECK_INTERVAL_MS', process.env.ROLLBACK_CHECK_INTERVAL_MS, 3_600_000, (m) => logger.warn(m)),
+          rollbackConfirmMs: parseConfirmMs(process.env.ROLLBACK_CONFIRM_MS, (m) => logger.warn(m)),
+          rollbackWindowBlocks: parseCount('ROLLBACK_WINDOW_BLOCKS', process.env.ROLLBACK_WINDOW_BLOCKS, 2160, (m) => logger.warn(m)),
+          maxPositionLookups: parseCount('ROLLBACK_MAX_LOOKUPS', process.env.ROLLBACK_MAX_LOOKUPS, 200, (m) => logger.warn(m)),
+          maxRollbackCandidates: parseCount('ROLLBACK_MAX_CANDIDATES', process.env.ROLLBACK_MAX_CANDIDATES, 10, (m) => logger.warn(m)),
           saveCheckpoint: async (cp) => {
             if (useDb) await (store as PgCertificateStore).setCheckpoint(provider!.name, cp.cursor!, cp.lastTxHash);
           },

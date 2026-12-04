@@ -10,6 +10,8 @@ export interface ProviderEvent {
   txHash: string;
   blockHeight: number;
   slot: number;
+  /** Index of the transaction within its block, when the provider has said. */
+  blockIndex?: number;
   metadataKey: number;
   payload: unknown;
   provider: string;
@@ -43,6 +45,8 @@ export interface TxPosition {
 
 /** A provider has no record of the transaction (as opposed to a failed request). */
 export class TxNotFoundError extends Error {
+  /** Mirrors the HTTP status the poll loop in index.ts keys on. */
+  readonly status = 404;
   constructor(public readonly txHash: string) {
     super(`transaction ${txHash} not found`);
     this.name = 'TxNotFoundError';
