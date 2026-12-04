@@ -1,0 +1,14 @@
+# Traefik file provider. The certificate is a Cloudflare Origin CA certificate;
+# the key never leaves the server. Files are mounted read-only at /certs.
+tls:
+  certificates:
+    - certFile: /certs/origin.pem
+      keyFile: /certs/origin.key
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /certs/origin.pem
+        keyFile: /certs/origin.key
+  options:
+    default:
+      minVersion: VersionTLS12
