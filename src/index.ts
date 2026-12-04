@@ -3,7 +3,8 @@ import express from 'express';
 import pino from 'pino';
 import { loadConfig } from './config';
 import { BlockfrostProvider } from './providers/blockfrost';
-import { ProviderCheckpoint } from './providers/provider';
+import { KoiosProvider } from './providers/koios';
+import { ProviderCheckpoint, ProviderClient } from './providers/provider';
 import { certificatesRouter } from './routes/certificates';
 import { InMemoryCertificateStore } from './services/certificate-service';
 import { PgCertificateStore } from './services/db';
@@ -22,18 +23,40 @@ async function main() {
   const store = useDb ? new PgCertificateStore() : new InMemoryCertificateStore();
   const config = loadConfig();
 
-  let provider: BlockfrostProvider | undefined;
+  let provider: (ProviderClient & { fetchNativeScript(policyId: string): Promise<unknown | null> }) | undefined;
+  let startHeight: number | undefined;
   let checkpoint: ProviderCheckpoint = { cursor: 1 };
 
-  if (config.blockfrost) {
+  if (config.provider === 'koios') {
+    if (config.koios) {
+      provider = new KoiosProvider({
+        network: config.koios.network,
+        metadataKey: 867,
+        apiKey: config.koios.apiKey,
+        baseUrl: config.koios.baseUrl,
+        rateLimitPerSecond: config.koios.rateLimitPerSecond,
+        pageSize: config.koios.pageSize,
+        warn: (message) => logger.warn(message),
+      });
+      startHeight = config.koios.startHeight;
+      logger.info(
+        { provider: provider.name, startHeight, rateLimit: config.koios.rateLimitPerSecond, keyed: !!config.koios.apiKey },
+        'koios provider configured'
+      );
+    } else {
+      logger.warn('Koios provider not configured; set KOIOS_NETWORK (or BLOCKFROST_NETWORK) to enable');
+    }
+  } else if (config.blockfrost) {
     provider = new BlockfrostProvider({
       projectId: config.blockfrost.projectId,
       network: config.blockfrost.network,
+      baseUrl: config.blockfrost.baseUrl,
       metadataKey: 867,
       rateLimitPerSecond: config.blockfrost.rateLimitPerSecond,
       pageSize: config.blockfrost.pageSize,
       warn: (message) => logger.warn(message),
     });
+    startHeight = config.blockfrost.startHeight;
     logger.info(
       { provider: provider.name, startHeight: config.blockfrost.startHeight, rateLimit: config.blockfrost.rateLimitPerSecond },
       'blockfrost provider configured'
@@ -73,7 +96,7 @@ async function main() {
         provider,
         store,
         {
-          startHeight: config.blockfrost?.startHeight,
+          startHeight,
           nativeScriptResolver: provider,
           reconcileIntervalMs,
           saveCheckpoint: async (cp) => {
