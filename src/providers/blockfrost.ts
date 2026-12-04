@@ -9,6 +9,8 @@ export interface BlockfrostConfig {
   /** Receives the warning when the configured page size is clamped. Defaults to console.warn. */
   warn?: (message: string) => void;
   projectId: string;
+  /** Replaces the per-network base URL, for a Blockfrost-compatible API such as Demeter's. */
+  baseUrl?: string;
   network: SupportedNetwork;
   metadataKey: number;
   pageSize?: number;
@@ -27,6 +29,7 @@ interface BlockfrostTx {
   block: string;
   block_height: number;
   slot: number;
+  index?: number;
 }
 
 const NETWORK_BASE: Record<SupportedNetwork, string> = {
@@ -37,7 +40,7 @@ const NETWORK_BASE: Record<SupportedNetwork, string> = {
 
 export class BlockfrostProvider implements ProviderClient {
   public readonly name = 'blockfrost';
-  private readonly config: Required<Omit<BlockfrostConfig, 'warn'>>;
+  private readonly config: Required<Omit<BlockfrostConfig, 'warn' | 'baseUrl'>>;
   private readonly delayMs: number;
   private readonly baseUrl: string;
 
@@ -46,7 +49,7 @@ export class BlockfrostProvider implements ProviderClient {
       throw new Error('Blockfrost projectId required');
     }
     if (config.pageSize !== undefined && config.pageSize > MAX_PAGE_SIZE) {
-      (config.warn ?? console.warn)(`Blockfrost page size ${config.pageSize} exceeds the maximum of ${MAX_PAGE_SIZE}; using ${MAX_PAGE_SIZE}`);
+      (config.warn ?? console.warn)(`Blockfrost page size ${config.pageSize} exceeds the maximum of ${MAX_PAGE_SIZE}; using ${MAX_PAGE_SIZE} (BLOCKFROST_PAGE_SIZE)`);
     }
     this.config = {
       metadataKey: config.metadataKey,
@@ -55,7 +58,7 @@ export class BlockfrostProvider implements ProviderClient {
       pageSize: Math.min(config.pageSize ?? 50, MAX_PAGE_SIZE),
       rateLimitPerSecond: config.rateLimitPerSecond ?? 10,
     };
-    this.baseUrl = NETWORK_BASE[config.network];
+    this.baseUrl = (config.baseUrl || NETWORK_BASE[config.network]).replace(/\/+$/, '');
     this.delayMs = Math.ceil(1000 / this.config.rateLimitPerSecond);
   }
 
@@ -65,7 +68,8 @@ export class BlockfrostProvider implements ProviderClient {
     });
     if (!res.ok) {
       const body = await res.text();
-      const err: any = new Error(`Blockfrost error ${res.status}: ${body}`);
+      const hint = res.status === 400 && /scan limit/i.test(body) ? ' (the API limits page x count on a listing; lower BLOCKFROST_PAGE_SIZE or see the README on provider limits)' : '';
+      const err: any = new Error(`Blockfrost error ${res.status}: ${body}${hint}`);
       err.status = res.status;
       throw err;
     }
@@ -80,18 +84,32 @@ export class BlockfrostProvider implements ProviderClient {
     const url = `${this.baseUrl}/txs/${txHash}`;
     const tx = await this.fetchJson<BlockfrostTx>(url);
     await this.sleep(this.delayMs);
-    return { txHash: tx.hash, blockHeight: tx.block_height, slot: tx.slot };
+    return { txHash: tx.hash, blockHeight: tx.block_height, slot: tx.slot, blockIndex: tx.index };
   }
 
   async listPage(page: number, order: 'asc' | 'desc', count: number): Promise<LabelItem[]> {
     const url = `${this.baseUrl}/metadata/txs/labels/${this.config.metadataKey}?order=${order}&page=${page}&count=${count}`;
-    const items = await this.fetchJson<BlockfrostMetadataItem[]>(url);
+    let items: BlockfrostMetadataItem[];
+    try {
+      items = await this.fetchJson<BlockfrostMetadataItem[]>(url);
+    } catch (err: any) {
+      // Blockfrost answers a page past the end with []; Demeter's compatible API answers 404. On page 1 a 404 means
+      // a wrong base URL or network, which must fail loudly rather than list nothing.
+      if (err?.status !== 404 || page <= 1) throw err;
+      items = [];
+    }
     await this.sleep(this.delayMs);
     return items.map((item) => ({
       txHash: item.tx_hash,
       metadataKey: Number(item.label ?? this.config.metadataKey) || this.config.metadataKey,
       payload: item.json_metadata ?? null,
     }));
+  }
+
+  async getTip(): Promise<{ height: number; slot: number }> {
+    const block = await this.fetchJson<{ height: number; slot: number }>(`${this.baseUrl}/blocks/latest`);
+    await this.sleep(this.delayMs);
+    return { height: block.height, slot: block.slot };
   }
 
   getPageSize(): number {

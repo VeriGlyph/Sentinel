@@ -51,7 +51,7 @@ export class Follower {
   private checkpoint: ProviderCheckpoint;
   private readonly remembered = new Set<string>();
   /** Only what the position lookup returned; the event is built from the listing that is being read. */
-  private readonly positions = new Map<string, { blockHeight: number; slot: number; txHash: string }>();
+  private readonly positions = new Map<string, { blockHeight: number; slot: number; txHash: string; blockIndex?: number }>();
   private readonly tipCount: number;
   private readonly maxTipPages: number;
   private readonly reconcileIntervalMs: number;
@@ -80,7 +80,7 @@ export class Follower {
   async step(): Promise<StepResult> {
     if (this.mode === 'start') {
       // A store that already holds the newest item is caught up: resume at the tip without walking history.
-      const newest = await this.provider.listPage(1, 'desc', this.tipCount);
+      const newest = await this.list(1, 'desc', this.tipCount, true);
       const known = await this.known(newest);
       const caughtUp = newest.length > 0 && known.has(newest[0].txHash);
       this.mode = caughtUp ? 'tip' : 'backfill';
@@ -91,6 +91,16 @@ export class Follower {
       if (caughtUp) return { atTip: true, listed: newest.length, ingested: 0 };
     }
     return this.mode === 'backfill' ? this.backfillStep() : this.tipStep();
+  }
+
+  /** Lists a page, letting a provider that loads payloads separately skip the ones already stored or remembered. */
+  private list(page: number, order: 'asc' | 'desc', count: number, payloadsUnneeded = false): Promise<LabelItem[]> {
+    return this.provider.listPage(page, order, count, async (hashes) => {
+      if (payloadsUnneeded) return new Set(hashes);
+      const stored = await this.store.getStoredTxHashes(hashes);
+      for (const h of hashes) if (this.remembered.has(h)) stored.add(h);
+      return stored;
+    });
   }
 
   private async known(items: LabelItem[]): Promise<Set<string>> {
@@ -108,7 +118,10 @@ export class Follower {
   private async toEvent(item: LabelItem): Promise<ProviderEvent | null> {
     let pos = this.positions.get(item.txHash);
     if (!pos) {
-      pos = await this.provider.fetchTx(item.txHash);
+      pos =
+        item.blockHeight !== undefined && item.slot !== undefined
+          ? { txHash: item.txHash, blockHeight: item.blockHeight, slot: item.slot, blockIndex: item.blockIndex }
+          : await this.provider.fetchTx(item.txHash);
       if (this.belowStart(pos.blockHeight)) {
         this.remembered.add(item.txHash);
         return null;
@@ -144,7 +157,7 @@ export class Follower {
   private async backfillStep(): Promise<StepResult> {
     const pageSize = this.provider.getPageSize();
     const cursor = this.checkpoint.cursor ?? 1;
-    const items = await this.provider.listPage(cursor, 'asc', pageSize);
+    const items = await this.list(cursor, 'asc', pageSize);
     const known = await this.known(items);
     const events: ProviderEvent[] = [];
     for (const item of items) {
@@ -183,7 +196,7 @@ export class Follower {
           this.checkpoint = { ...this.checkpoint, cursor: 1 };
           return { atTip: false, listed, ingested: 0 };
         }
-        const items = await this.provider.listPage(page, 'desc', this.tipCount);
+        const items = await this.list(page, 'desc', this.tipCount);
         listed += items.length;
         if (!items.length) break;
         const known = await this.known(items);
@@ -245,7 +258,7 @@ export class Follower {
     let lastKnown = -1;
     let index = 0;
     for (let page = 1; ; page++) {
-      const items = await this.provider.listPage(page, 'asc', this.sweepCount);
+      const items = await this.list(page, 'asc', this.sweepCount);
       if (!items.length) break;
       const known = await this.known(items);
       for (const item of items) {

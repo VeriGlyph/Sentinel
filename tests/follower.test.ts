@@ -28,10 +28,11 @@ function fakeBlockfrost() {
       const from = (Number(page) - 1) * Number(count);
       return new Response(JSON.stringify(all.slice(from, from + Number(count))), { status: 200 });
     }
+    if (url.endsWith('/blocks/latest')) return new Response(JSON.stringify({ hash: 'b', height: 4242, slot: 99999 }), { status: 200 });
     const tx = url.match(/\/txs\/([0-9a-f]{64})$/);
     if (tx && chain.height.has(tx[1])) {
       const height = chain.height.get(tx[1])!;
-      return new Response(JSON.stringify({ hash: tx[1], block: 'b', block_height: height, slot: height * 20 }), { status: 200 });
+      return new Response(JSON.stringify({ hash: tx[1], block: 'b', block_height: height, slot: height * 20, index: 3 }), { status: 200 });
     }
     return new Response('{}', { status: 404 });
   }) as typeof fetch;
@@ -239,5 +240,25 @@ describe('BlockfrostProvider page size', () => {
     expect(new BlockfrostProvider({ projectId: 'p', network: 'mainnet', metadataKey: 867, pageSize: 100, warn }).getPageSize()).toBe(100);
     expect(new BlockfrostProvider({ projectId: 'p', network: 'mainnet', metadataKey: 867, warn }).getPageSize()).toBe(50);
     expect(warn).not.toHaveBeenCalled();
+  });
+});
+
+describe('BlockfrostProvider position and tip', () => {
+  it('fetchTx carries the in-block index, the listing carries no position, and getTip reads /blocks/latest', async () => {
+    const realFetch = global.fetch;
+    const bf = fakeBlockfrost();
+    bf.add(1);
+    global.fetch = bf.stub;
+    try {
+      const p = new BlockfrostProvider({ projectId: 'p', network: 'mainnet', metadataKey: 867, rateLimitPerSecond: 1000 });
+      expect(await p.fetchTx(hash(1))).toEqual({ txHash: hash(1), blockHeight: 1001, slot: 20020, blockIndex: 3 });
+      const [item] = await p.listPage(1, 'asc', 5);
+      expect(item.blockHeight).toBeUndefined();
+      expect(item.slot).toBeUndefined();
+      expect(item.blockIndex).toBeUndefined();
+      expect(await p.getTip()).toEqual({ height: 4242, slot: 99999 });
+    } finally {
+      global.fetch = realFetch;
+    }
   });
 });
