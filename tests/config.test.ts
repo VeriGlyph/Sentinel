@@ -1,4 +1,4 @@
-import { parsePageSize } from '../src/config';
+import { parseConfirmMs, parsePageSize } from '../src/config';
 
 describe('parsePageSize', () => {
   it.each([
@@ -59,5 +59,25 @@ describe('loadConfig', () => {
     loadConfig({ PROVIDER: 'koios', KOIOS_NETWORK: 'preprod', KOIOS_PAGE_SIZE: 'x' });
     expect(warn.mock.calls[0][0]).toMatch(/KOIOS_PAGE_SIZE/);
     warn.mockRestore();
+  });
+});
+
+describe('parseConfirmMs', () => {
+  it.each([
+    ['60000', 60000],
+    ['900000', 900000],
+    ['21600000', 21600000],
+    [undefined, 900000],
+    ['', 900000],
+  ])('reads %p as %p without a warning', (raw, expected) => {
+    const warn = jest.fn();
+    expect(parseConfirmMs(raw as string | undefined, warn)).toBe(expected);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each(['59999', '21600001', '1e6', '0x10000', '-900000', ' 900000', '900000.5', 'abc'])('uses the default with a warning for %p', (raw) => {
+    const warn = jest.fn();
+    expect(parseConfirmMs(raw, warn)).toBe(900000);
+    expect(warn).toHaveBeenCalled();
   });
 });

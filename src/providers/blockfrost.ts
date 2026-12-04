@@ -1,4 +1,4 @@
-import { LabelItem, ProviderClient, TxPosition } from './provider';
+import { LabelItem, ProviderClient, TxNotFoundError, TxPosition } from './provider';
 
 type SupportedNetwork = 'mainnet' | 'preprod' | 'preview';
 
@@ -82,7 +82,13 @@ export class BlockfrostProvider implements ProviderClient {
 
   async fetchTx(txHash: string): Promise<TxPosition> {
     const url = `${this.baseUrl}/txs/${txHash}`;
-    const tx = await this.fetchJson<BlockfrostTx>(url);
+    let tx: BlockfrostTx;
+    try {
+      tx = await this.fetchJson<BlockfrostTx>(url);
+    } catch (err: any) {
+      if (err?.status === 404) throw new TxNotFoundError(txHash);
+      throw err;
+    }
     await this.sleep(this.delayMs);
     return { txHash: tx.hash, blockHeight: tx.block_height, slot: tx.slot, blockIndex: tx.index };
   }

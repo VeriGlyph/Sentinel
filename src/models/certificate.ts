@@ -1,10 +1,15 @@
-export type CertificateStatus = 'valid' | 'invalid' | 'unparsed';
+export type CertificateStatus = 'valid' | 'invalid' | 'unparsed' | 'rolled_back';
+
+/** Stored for a registration whose transaction the provider no longer lists and no longer finds on chain. */
+export const ROLLED_BACK_MESSAGE = 'transaction is no longer on chain (rolled back)';
 
 export interface CertificateRecord {
   id: string;
   txHash: string;
   blockHeight: number;
   slot: number;
+  /** Position within the block; undefined until the provider has said. */
+  blockIndex?: number;
   provider: string;
   metadataKey: number;
   rawPayload: unknown;

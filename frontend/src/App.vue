@@ -76,7 +76,7 @@ interface Certificate {
   id: string;
   txHash: string;
   certificateType?: string;
-  status: 'valid' | 'invalid' | 'unparsed';
+  status: 'valid' | 'invalid' | 'unparsed' | 'rolled_back';
   provider: string;
   observedAt: string;
   validatedAt?: string;
