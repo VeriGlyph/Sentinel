@@ -1,4 +1,4 @@
-import { BlockfrostProvider } from '../src/providers/blockfrost';
+import { BlockfrostProvider, MAX_PAGE_SIZE } from '../src/providers/blockfrost';
 import { InMemoryCertificateStore } from '../src/services/certificate-service';
 import { Follower } from '../src/services/follower';
 
@@ -219,5 +219,23 @@ describe('Follower over a stubbed Blockfrost', () => {
     bf.requests.length = 0;
     await f.step();
     expect(bf.requests).toHaveLength(1);
+  });
+});
+
+describe('BlockfrostProvider page size', () => {
+  it('clamps a page size above the maximum and warns', () => {
+    const warn = jest.fn();
+    const provider = new BlockfrostProvider({ projectId: 'p', network: 'mainnet', metadataKey: 867, pageSize: 250, warn });
+    expect(MAX_PAGE_SIZE).toBe(100);
+    expect(provider.getPageSize()).toBe(100);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/250.*maximum of 100/);
+  });
+
+  it('keeps a page size within the maximum without a warning', () => {
+    const warn = jest.fn();
+    expect(new BlockfrostProvider({ projectId: 'p', network: 'mainnet', metadataKey: 867, pageSize: 100, warn }).getPageSize()).toBe(100);
+    expect(new BlockfrostProvider({ projectId: 'p', network: 'mainnet', metadataKey: 867, warn }).getPageSize()).toBe(50);
+    expect(warn).not.toHaveBeenCalled();
   });
 });

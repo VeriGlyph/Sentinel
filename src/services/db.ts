@@ -48,6 +48,10 @@ export class PgCertificateStore {
     });
   }
 
+  async close(): Promise<void> {
+    await this.knex.destroy();
+  }
+
   async upsertCertificate(record: CertificateRecord): Promise<void> {
     const json = (val: unknown) => (val === undefined ? null : JSON.stringify(val));
 

@@ -32,6 +32,7 @@ async function main() {
       metadataKey: 867,
       rateLimitPerSecond: config.blockfrost.rateLimitPerSecond,
       pageSize: config.blockfrost.pageSize,
+      warn: (message) => logger.warn(message),
     });
     logger.info(
       { provider: provider.name, startHeight: config.blockfrost.startHeight, rateLimit: config.blockfrost.rateLimitPerSecond },

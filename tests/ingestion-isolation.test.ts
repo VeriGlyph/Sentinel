@@ -3,6 +3,7 @@ import path from 'path';
 import { InMemoryCertificateStore } from '../src/services/certificate-service';
 import { ingestProviderEvents } from '../src/services/certificate-ingestion';
 import { ProviderEvent } from '../src/providers/provider';
+import { CertificateRecord } from '../src/models/certificate';
 import { CorpusFile, toEvent } from './helpers/registration-corpus';
 
 const preprod = JSON.parse(readFileSync(path.join(__dirname, 'fixtures/registrations/preprod.json'), 'utf8')) as CorpusFile;
@@ -116,5 +117,53 @@ describe('ingestProviderEvents isolates validation failures', () => {
     expect(res.record.status).toBe('unparsed');
     expect(res.record.validationErrors).toEqual(['metadata has no JSON rendering (the provider returned null)']);
     expect(res.record.rawPayload).toBeNull();
+  });
+});
+
+/** Serialises the payloads the way PgCertificateStore.upsertCertificate does, then keeps the record. */
+class SerialisingStore extends InMemoryCertificateStore {
+  async upsertCertificate(record: CertificateRecord): Promise<void> {
+    const json = (val: unknown) => (val === undefined ? null : JSON.stringify(val));
+    json(record.rawPayload);
+    json(record.parsedPayload);
+    json(record.validationErrors);
+    return super.upsertCertificate(record);
+  }
+}
+
+describe('payloads that cannot be serialised', () => {
+  const deepest = JSON.parse(readFileSync(path.join(__dirname, 'fixtures/deepest-nesting.json'), 'utf8')) as {
+    caseId: string;
+    payload: unknown;
+  };
+
+  it('uses a case from the suite', () => {
+    expect(deepest.caseId).toBe('cip88/base/v1-native-deepest-nesting');
+    expect(() => JSON.stringify(deepest.payload)).toThrow(RangeError);
+  });
+
+  it('stores the 15,962-deep registration as invalid with a marker, and the page continues', async () => {
+    const store = new SerialisingStore();
+    const results = await ingestProviderEvents(
+      [toEvent(good[0]), event('deepest', deepest.payload, 7), toEvent(good[1])],
+      store
+    );
+    expect(results).toHaveLength(3);
+    const byTx = new Map((await store.getCertificates()).map((r) => [r.txHash, r]));
+    expect(byTx.get(good[0].hash)?.status).toBe(good[0].pinned_status);
+    expect(byTx.get(good[1].hash)?.status).toBe(good[1].pinned_status);
+    const bad = byTx.get('deepest')!;
+    expect(bad.status).toBe('invalid');
+    expect(bad.rawPayload).toEqual({ unserialisable: true });
+    expect(bad.parsedPayload).toBeUndefined();
+    expect(bad.validationErrors?.some((e) => /^payload could not be serialised: .*call stack/.test(e))).toBe(true);
+  });
+
+  it('still propagates a failing write of a serialisable record', async () => {
+    const store = new SerialisingStore();
+    store.upsertCertificate = async () => {
+      throw new Error('connection terminated');
+    };
+    await expect(ingestProviderEvents([toEvent(good[0])], store)).rejects.toThrow('connection terminated');
   });
 });

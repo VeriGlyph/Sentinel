@@ -87,6 +87,8 @@ function guarded<T>(fn: () => T): Guarded<T> {
 
 export const NO_JSON_RENDERING = 'metadata has no JSON rendering (the provider returned null)';
 
+export const UNSERIALISABLE_PAYLOAD = { unserialisable: true };
+
 const failureMessage = (message: string) => `verification failed: ${message}`;
 
 function normalizeMetadata(event: ProviderEvent): unknown {
@@ -249,6 +251,20 @@ export async function ingestProviderEvents(
       scopeId,
       nonce: validation.data?.nonce,
     };
+
+    // The store serialises both payloads as JSON. Input that cannot be serialised (nesting deeper than the
+    // stack allows) is a property of the registration, not a store failure, so it is recorded as invalid
+    // with a marker in place of the payloads instead of being left to fail the write on every retry.
+    const serialised = guarded(() => {
+      JSON.stringify(record.rawPayload ?? null);
+      JSON.stringify(record.parsedPayload ?? null);
+    });
+    if (!serialised.ok) {
+      record.rawPayload = UNSERIALISABLE_PAYLOAD;
+      record.parsedPayload = undefined;
+      record.status = 'invalid';
+      record.validationErrors = [...(record.validationErrors ?? []), `payload could not be serialised: ${serialised.message}`];
+    }
 
     await store.upsertCertificate(record);
     const ok = record.status === 'valid';

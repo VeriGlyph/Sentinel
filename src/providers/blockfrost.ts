@@ -2,7 +2,12 @@ import { LabelItem, ProviderClient, TxPosition } from './provider';
 
 type SupportedNetwork = 'mainnet' | 'preprod' | 'preview';
 
+/** Largest `count` Blockfrost accepts on a listing. */
+export const MAX_PAGE_SIZE = 100;
+
 export interface BlockfrostConfig {
+  /** Receives the warning when the configured page size is clamped. Defaults to console.warn. */
+  warn?: (message: string) => void;
   projectId: string;
   network: SupportedNetwork;
   metadataKey: number;
@@ -32,7 +37,7 @@ const NETWORK_BASE: Record<SupportedNetwork, string> = {
 
 export class BlockfrostProvider implements ProviderClient {
   public readonly name = 'blockfrost';
-  private readonly config: Required<BlockfrostConfig>;
+  private readonly config: Required<Omit<BlockfrostConfig, 'warn'>>;
   private readonly delayMs: number;
   private readonly baseUrl: string;
 
@@ -40,11 +45,14 @@ export class BlockfrostProvider implements ProviderClient {
     if (!config.projectId) {
       throw new Error('Blockfrost projectId required');
     }
+    if (config.pageSize !== undefined && config.pageSize > MAX_PAGE_SIZE) {
+      (config.warn ?? console.warn)(`Blockfrost page size ${config.pageSize} exceeds the maximum of ${MAX_PAGE_SIZE}; using ${MAX_PAGE_SIZE}`);
+    }
     this.config = {
       metadataKey: config.metadataKey,
       network: config.network,
       projectId: config.projectId,
-      pageSize: config.pageSize ?? 50,
+      pageSize: Math.min(config.pageSize ?? 50, MAX_PAGE_SIZE),
       rateLimitPerSecond: config.rateLimitPerSecond ?? 10,
     };
     this.baseUrl = NETWORK_BASE[config.network];
