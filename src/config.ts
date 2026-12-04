@@ -101,3 +101,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   return { port, provider, blockfrost, koios };
 }
+
+/** A count setting: a non-negative integer, or the default with a warning. */
+export function parseCount(name: string, raw: string | undefined, fallback: number, warn: (message: string) => void = console.warn): number {
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    warn(`${name}=${JSON.stringify(raw)} is not a non-negative integer; using ${fallback}`);
+    return fallback;
+  }
+  return value;
+}
+
+/**
+ * The delay between the two checks that must both miss a registration before it is retired: decimal digits only,
+ * from a minute to six hours (a longer delay can outlast the rollback window, so no candidate would be confirmed).
+ */
+export function parseConfirmMs(raw: string | undefined, warn: (message: string) => void = console.warn): number {
+  const fallback = 900_000;
+  if (raw === undefined || raw === '') return fallback;
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value) || value < 60_000 || value > 21_600_000) {
+    warn(`ROLLBACK_CONFIRM_MS=${JSON.stringify(raw)} is not a whole number of milliseconds from 60000 to 21600000; using ${fallback}`);
+    return fallback;
+  }
+  return value;
+}

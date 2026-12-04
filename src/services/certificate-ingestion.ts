@@ -85,6 +85,9 @@ function guarded<T>(fn: () => T): Guarded<T> {
   }
 }
 
+/** The validation error of a native script registration whose script could not be fetched. */
+export const SCRIPT_UNAVAILABLE = 'native script body unavailable for policy verification';
+
 export const NO_JSON_RENDERING = 'metadata has no JSON rendering (the provider returned null)';
 
 export const UNSERIALISABLE_PAYLOAD = { unserialisable: true };
@@ -297,7 +300,7 @@ async function evaluate(
 
         if (!policyScripts.length) {
           status = 'unparsed';
-          ingestionErrors.push('native script body unavailable for policy verification');
+          ingestionErrors.push(SCRIPT_UNAVAILABLE);
         } else {
           const found = guarded(() => containsAnyKeyHash(policyScripts, witnessKeyHashes));
           if (!found.ok) {
