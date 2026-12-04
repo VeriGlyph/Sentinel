@@ -73,6 +73,22 @@ const containsAnyKeyHash = (scripts: unknown[], targetHashes: string[]): boolean
   return false;
 };
 
+type Guarded<T> = { ok: true; value: T } | { ok: false; message: string };
+
+// Runs pure validation code so that an input that makes it throw becomes a verdict for that one event.
+// Store and provider calls are never run through this, so their failures still propagate.
+function guarded<T>(fn: () => T): Guarded<T> {
+  try {
+    return { ok: true, value: fn() };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export const NO_JSON_RENDERING = 'metadata has no JSON rendering (the provider returned null)';
+
+const failureMessage = (message: string) => `verification failed: ${message}`;
+
 function normalizeMetadata(event: ProviderEvent): unknown {
   if (event.metadataKey === 867) {
     // Some providers may hand us only the registration object; wrap it under 867 if needed
@@ -92,10 +108,17 @@ export async function ingestProviderEvents(
 
   for (const event of events) {
     const metadata = normalizeMetadata(event);
-    const validation = validateCip88(metadata);
+    const validated: Guarded<ReturnType<typeof validateCip88>> = event.metadataUnavailable
+      ? { ok: true, value: { ok: false, errors: [NO_JSON_RENDERING] } }
+      : guarded(() => validateCip88(metadata));
+    const validation: ReturnType<typeof validateCip88> = validated.ok
+      ? validated.value
+      : { ok: false, errors: [failureMessage(validated.message)] };
 
     let status: CertificateStatus = validation.ok
       ? 'valid'
+      : event.metadataUnavailable
+      ? 'unparsed'
       : validation.errors.some((e) => e.toLowerCase().includes('unsupported scope'))
       ? 'unparsed'
       : 'invalid';
@@ -121,21 +144,34 @@ export async function ingestProviderEvents(
         }
       }
 
-      const sigResult = verifyCip88Signatures(validation.registrationRaw, validation.data);
-      signatureValid = sigResult.status === 'valid';
-      signatureErrors = sigResult.errors.length ? sigResult.errors : undefined;
-      signatureVerifiedBy = sigResult.verifiedBy;
-
-      if (sigResult.status === 'invalid') {
+      const data = validation.data;
+      const registrationRaw = validation.registrationRaw;
+      const signed = guarded(() => verifyCip88Signatures(registrationRaw, data));
+      if (!signed.ok) {
         status = 'invalid';
-        ingestionErrors.push(...(sigResult.errors || []));
-      } else if (sigResult.status === 'unsupported' && status === 'valid') {
-        status = 'unparsed';
+        ingestionErrors.push(failureMessage(signed.message));
+      } else {
+        const sigResult = signed.value;
+        signatureValid = sigResult.status === 'valid';
+        signatureErrors = sigResult.errors.length ? sigResult.errors : undefined;
+        signatureVerifiedBy = sigResult.verifiedBy;
+
+        if (sigResult.status === 'invalid') {
+          status = 'invalid';
+          ingestionErrors.push(...(sigResult.errors || []));
+        } else if (sigResult.status === 'unsupported' && status === 'valid') {
+          status = 'unparsed';
+        }
       }
 
       if (status === 'valid' && validation.data.scope.scopeType === 'stake_pool') {
         const poolId = validation.data.scope.poolId;
-        if (!poolId || !isSignedByPoolColdKey(poolId, signatureVerifiedBy ?? [])) {
+        const verifiedBy = signatureVerifiedBy ?? [];
+        const poolCheck = guarded(() => !!poolId && isSignedByPoolColdKey(poolId, verifiedBy));
+        if (!poolCheck.ok) {
+          status = 'invalid';
+          ingestionErrors.push(failureMessage(poolCheck.message));
+        } else if (!poolCheck.value) {
           status = 'invalid';
           ingestionErrors.push('no witness signed by the pool cold key');
         }
@@ -146,7 +182,13 @@ export async function ingestProviderEvents(
         validation.data.scope.scopeType === 'native_script' &&
         signatureVerifiedBy?.length
       ) {
-        const witnessKeyHashes = signatureVerifiedBy.map((pk) => getHash(normalizeHex(pk), 28));
+        const verifiedBy = signatureVerifiedBy;
+        const hashed = guarded(() => verifiedBy.map((pk) => getHash(normalizeHex(pk), 28)));
+        const witnessKeyHashes = hashed.ok ? hashed.value : [];
+        if (!hashed.ok) {
+          status = 'invalid';
+          ingestionErrors.push(failureMessage(hashed.message));
+        }
         const policyId = normalizePolicyId(validation.data.scope.policyId);
         let policyScripts: unknown[] = validation.data.scope.policyScripts ?? [];
 

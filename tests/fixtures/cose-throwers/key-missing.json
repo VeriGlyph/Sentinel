@@ -1,0 +1,29 @@
+{
+  "caseId": "cip88/witness-cose/key-missing",
+  "source": "https://github.com/can-i-use-cardano/can-i-use-cardano",
+  "payload": {
+    "0": 2,
+    "1": {
+      "1": [
+        1,
+        "0x27a11f4baddbdfeff0ca4991fb97fd5fa31f80add7328097091b7e96"
+      ],
+      "2": [],
+      "3": [
+        2
+      ],
+      "4": 100000000,
+      "7": "0x1924885089636996a5bbc7cc15a1dd4524e3ab3f6570198f3e3ea58e53baf605"
+    },
+    "2": [
+      {
+        "2": [
+          "0xa201276761646472657373581c27a11f4baddbdfeff0ca4991fb97fd5fa31f80add7328097091b7e96",
+          0,
+          "0x02c28d522a1c6db6e1d6893edd3e46aaae497238d9435443f95b9639b81d07d3",
+          "0x9b4f081a4a7b2d533345d8f69298de9bd0f5e154c1dcf87583fcd7ca95cdec0f0e22dad55d2a3ef3c3ee58941e11e603a782d8745ddecc842f6ed1cab3ef3804"
+        ]
+      }
+    ]
+  }
+}

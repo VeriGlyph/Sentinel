@@ -1,4 +1,4 @@
-import { ProviderCheckpoint, ProviderClient, ProviderEvent } from './provider';
+import { LabelItem, ProviderClient, TxPosition } from './provider';
 
 type SupportedNetwork = 'mainnet' | 'preprod' | 'preview';
 
@@ -6,7 +6,6 @@ export interface BlockfrostConfig {
   projectId: string;
   network: SupportedNetwork;
   metadataKey: number;
-  startHeight?: number;
   pageSize?: number;
   rateLimitPerSecond?: number;
 }
@@ -33,7 +32,7 @@ const NETWORK_BASE: Record<SupportedNetwork, string> = {
 
 export class BlockfrostProvider implements ProviderClient {
   public readonly name = 'blockfrost';
-  private readonly config: Required<Omit<BlockfrostConfig, 'startHeight'>> & { startHeight?: number };
+  private readonly config: Required<BlockfrostConfig>;
   private readonly delayMs: number;
   private readonly baseUrl: string;
 
@@ -47,7 +46,6 @@ export class BlockfrostProvider implements ProviderClient {
       projectId: config.projectId,
       pageSize: config.pageSize ?? 50,
       rateLimitPerSecond: config.rateLimitPerSecond ?? 10,
-      startHeight: config.startHeight,
     };
     this.baseUrl = NETWORK_BASE[config.network];
     this.delayMs = Math.ceil(1000 / this.config.rateLimitPerSecond);
@@ -70,18 +68,22 @@ export class BlockfrostProvider implements ProviderClient {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  private async fetchTxDetails(txHash: string): Promise<BlockfrostTx> {
+  async fetchTx(txHash: string): Promise<TxPosition> {
     const url = `${this.baseUrl}/txs/${txHash}`;
-    const data = await this.fetchJson<BlockfrostTx>(url);
+    const tx = await this.fetchJson<BlockfrostTx>(url);
     await this.sleep(this.delayMs);
-    return data;
+    return { txHash: tx.hash, blockHeight: tx.block_height, slot: tx.slot };
   }
 
-  private async fetchMetadataPage(page: number): Promise<BlockfrostMetadataItem[]> {
-    const url = `${this.baseUrl}/metadata/txs/labels/${this.config.metadataKey}?order=asc&page=${page}&count=${this.config.pageSize}`;
-    const data = await this.fetchJson<BlockfrostMetadataItem[]>(url);
+  async listPage(page: number, order: 'asc' | 'desc', count: number): Promise<LabelItem[]> {
+    const url = `${this.baseUrl}/metadata/txs/labels/${this.config.metadataKey}?order=${order}&page=${page}&count=${count}`;
+    const items = await this.fetchJson<BlockfrostMetadataItem[]>(url);
     await this.sleep(this.delayMs);
-    return data;
+    return items.map((item) => ({
+      txHash: item.tx_hash,
+      metadataKey: Number(item.label ?? this.config.metadataKey) || this.config.metadataKey,
+      payload: item.json_metadata ?? null,
+    }));
   }
 
   getPageSize(): number {
@@ -98,32 +100,5 @@ export class BlockfrostProvider implements ProviderClient {
       if (err?.status === 404) return null;
       throw err;
     }
-  }
-
-  async pullSince(checkpoint?: ProviderCheckpoint): Promise<ProviderEvent[]> {
-    const page = checkpoint?.cursor ?? 1;
-    const items = await this.fetchMetadataPage(page);
-    if (!items.length) return [];
-
-    const events: ProviderEvent[] = [];
-    for (const item of items) {
-      if (!item.json_metadata) continue;
-      const tx = await this.fetchTxDetails(item.tx_hash);
-      if (this.config.startHeight && tx.block_height < this.config.startHeight) {
-        continue;
-      }
-      const metadataKey = Number(item.label ?? this.config.metadataKey) || this.config.metadataKey;
-      events.push({
-        txHash: tx.hash,
-        blockHeight: tx.block_height,
-        slot: tx.slot,
-        provider: this.name,
-        metadataKey,
-        payload: item.json_metadata,
-        observedAt: new Date().toISOString(),
-      });
-    }
-
-    return events;
   }
 }

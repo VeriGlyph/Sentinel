@@ -1,0 +1,35 @@
+{
+  "caseId": "cip88/witness-cose/protected-address-capitalised",
+  "source": "https://github.com/can-i-use-cardano/can-i-use-cardano",
+  "payload": {
+    "0": 2,
+    "1": {
+      "1": [
+        1,
+        "0x27a11f4baddbdfeff0ca4991fb97fd5fa31f80add7328097091b7e96"
+      ],
+      "2": [],
+      "3": [
+        2
+      ],
+      "4": 100000000,
+      "7": "0x1924885089636996a5bbc7cc15a1dd4524e3ab3f6570198f3e3ea58e53baf605"
+    },
+    "2": [
+      {
+        "1": {
+          "1": 1,
+          "3": -8,
+          "-1": 6,
+          "-2": "0x3281aa2dcf03355daad7545b826838af90fd35fda11f0a4bfaf2afee0b26c7a0"
+        },
+        "2": [
+          "0xa201276741646472657373581c27a11f4baddbdfeff0ca4991fb97fd5fa31f80add7328097091b7e96",
+          0,
+          "0x02c28d522a1c6db6e1d6893edd3e46aaae497238d9435443f95b9639b81d07d3",
+          "0xcb834d1599c084c2c09c50ea4f5a27575da998a06e3c09106485b69686d2fb018825aaf4681a49eba121876074420e8d97ac7b343df2f99b077b42a6ac6ce504"
+        ]
+      }
+    ]
+  }
+}

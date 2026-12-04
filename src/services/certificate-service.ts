@@ -26,6 +26,11 @@ export class InMemoryCertificateStore {
     });
   }
 
+  async getStoredTxHashes(txHashes: string[]): Promise<Set<string>> {
+    const wanted = new Set(txHashes);
+    return new Set([...this.store.values()].map((r) => r.txHash).filter((h) => wanted.has(h)));
+  }
+
   async getMaxNonce(scopeId: string): Promise<number | undefined> {
     const matching = [...this.store.values()].filter((r) => r.scopeId === scopeId && r.status === 'valid');
     if (!matching.length) return undefined;

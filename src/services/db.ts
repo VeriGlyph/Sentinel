@@ -134,6 +134,12 @@ export class PgCertificateStore {
     }));
   }
 
+  async getStoredTxHashes(txHashes: string[]): Promise<Set<string>> {
+    if (!txHashes.length) return new Set();
+    const rows = (await this.knex('certificates').whereIn('tx_hash', txHashes).select('tx_hash')) as { tx_hash: string }[];
+    return new Set(rows.map((r) => r.tx_hash));
+  }
+
   async getMaxNonce(scopeId: string): Promise<number | undefined> {
     const row = (await this.knex('certificates')
       .where({ scope_id: scopeId, status: 'valid' })

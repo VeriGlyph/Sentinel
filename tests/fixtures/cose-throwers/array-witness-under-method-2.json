@@ -1,0 +1,25 @@
+{
+  "caseId": "cip88/witness-cose/array-witness-under-method-2",
+  "source": "https://github.com/can-i-use-cardano/can-i-use-cardano",
+  "payload": {
+    "0": 2,
+    "1": {
+      "1": [
+        1,
+        "0x27a11f4baddbdfeff0ca4991fb97fd5fa31f80add7328097091b7e96"
+      ],
+      "2": [],
+      "3": [
+        2
+      ],
+      "4": 100000000,
+      "7": "0x1924885089636996a5bbc7cc15a1dd4524e3ab3f6570198f3e3ea58e53baf605"
+    },
+    "2": [
+      [
+        "0x3281aa2dcf03355daad7545b826838af90fd35fda11f0a4bfaf2afee0b26c7a0",
+        "0x7b84d4cc37c13dc6e27d1c117f9266474e6cf5714914b1f5738958ec0378c7a81460083ffe2e18b7efab7f22b8876ba08329bde8eeaf894ddbfe645666f91804"
+      ]
+    ]
+  }
+}
