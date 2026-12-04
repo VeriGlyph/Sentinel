@@ -2,7 +2,7 @@ FROM node:20-alpine
 
 WORKDIR /app
 
-COPY package*.json tsconfig.json jest.config.ts ./
+COPY package*.json tsconfig.json tsconfig.build.json jest.config.ts ./
 COPY src ./src
 COPY migrations ./migrations
 COPY knexfile.js ./knexfile.js
