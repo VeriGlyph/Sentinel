@@ -5,7 +5,7 @@ import nacl from 'tweetnacl';
 import { InMemoryCertificateStore } from '../src/services/certificate-service';
 import { ingestProviderEvents } from '../src/services/certificate-ingestion';
 import { ProviderEvent } from '../src/providers/provider';
-import { getHash, normalizeForSignature } from '../src/lib/cip88';
+import { getHash, normalizeForSignature, ParsedCip88 } from '../src/lib/cip88';
 import { hexToBytes } from '../src/lib/hex';
 
 function loadJson(relPath: string) {
@@ -188,6 +188,81 @@ describe('ingestProviderEvents', () => {
         const record = (await store.getCertificates())[0];
         expect(record.status).toBe('unparsed');
         expect(record.validationErrors?.join(' ')).toMatch(/unavailable/i);
+    });
+
+    const buildSignedPoolEvent = (opts: { signer: nacl.SignKeyPair; poolId?: string; nonce?: number; txHash?: string }) => {
+        const pubKeyHex = Buffer.from(opts.signer.publicKey).toString('hex');
+        const poolId = opts.poolId ?? getHash(pubKeyHex, 28);
+        const calidusKeyHex = Buffer.from(nacl.sign.keyPair().publicKey).toString('hex');
+        const payload = {
+            0: 2,
+            1: {
+                1: [1, `0x${poolId}`],
+                2: [],
+                3: [0],
+                4: opts.nonce ?? 1,
+                7: `0x${calidusKeyHex}`,
+            },
+            2: [[`0x${pubKeyHex}`, '']],
+        };
+        const messageHex = normalizeForSignature(payload[1], true);
+        const signature = nacl.sign.detached(hexToBytes(messageHex), opts.signer.secretKey);
+        payload[2][0][1] = `0x${Buffer.from(signature).toString('hex')}`;
+
+        const event: ProviderEvent = {
+            txHash: opts.txHash ?? 'stake-pool',
+            blockHeight: 123,
+            slot: 456,
+            provider: 'test',
+            metadataKey: 867,
+            payload,
+            observedAt: new Date().toISOString(),
+        };
+        return { event, poolId, calidusKeyHex };
+    };
+
+    it('stores a stake pool registration signed by the pool cold key as valid', async () => {
+        const store = new InMemoryCertificateStore();
+        const coldKey = nacl.sign.keyPair();
+        const { event, poolId } = buildSignedPoolEvent({ signer: coldKey });
+
+        const results = await ingestProviderEvents([event], store);
+        expect(results[0].ok).toBe(true);
+        const record = (await store.getCertificates())[0];
+        expect(record.status).toBe('valid');
+        expect(record.certificateType).toBe('cip-151');
+        expect(record.scopeId).toBe(poolId);
+    });
+
+    it('marks a stake pool registration invalid when no witness key hashes to the pool ID', async () => {
+        const store = new InMemoryCertificateStore();
+        const coldKey = nacl.sign.keyPair();
+        const otherKey = nacl.sign.keyPair();
+        const poolId = getHash(Buffer.from(coldKey.publicKey).toString('hex'), 28);
+        const { event } = buildSignedPoolEvent({ signer: otherKey, poolId });
+
+        const results = await ingestProviderEvents([event], store);
+        expect(results[0].ok).toBe(false);
+        const record = (await store.getCertificates())[0];
+        expect(record.status).toBe('invalid');
+        expect((record.parsedPayload as ParsedCip88 | undefined)?.signatureValid).toBe(true);
+        expect(record.validationErrors?.join(' ')).toMatch(/pool cold key/i);
+        expect(await store.getLatestCertificate(poolId)).toBeUndefined();
+    });
+
+    it('ignores a rejected stake pool registration when checking the next nonce', async () => {
+        const store = new InMemoryCertificateStore();
+        const coldKey = nacl.sign.keyPair();
+        const otherKey = nacl.sign.keyPair();
+        const poolId = getHash(Buffer.from(coldKey.publicKey).toString('hex'), 28);
+        const rejected = buildSignedPoolEvent({ signer: otherKey, poolId, nonce: 1000, txHash: 'pool-other-key' });
+        const accepted = buildSignedPoolEvent({ signer: coldKey, nonce: 2, txHash: 'pool-cold-key' });
+
+        await ingestProviderEvents([rejected.event, accepted.event], store);
+
+        const latest = await store.getLatestCertificate(poolId);
+        expect(latest?.txHash).toBe('pool-cold-key');
+        expect((latest?.parsedPayload as ParsedCip88 | undefined)?.calidusKey).toBe(`0x${accepted.calidusKeyHex}`);
     });
 
     it('skips re-processing identical tx + scope to avoid nonce self-conflict', async () => {

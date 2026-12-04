@@ -219,6 +219,20 @@ export function getHash(content: any, digestLengthBytes: number = 32) {
     return blakejs.blake2bHex(Buffer.from(content, 'hex'), undefined, digestLengthBytes)
 }
 
+/**
+ * CIP-151 defines the pool ID as the blake2b-224 hash of the pool cold public
+ * key and requires a stake pool registration to carry a signature from that
+ * key. A witness only proves authority over the pool when its key hashes to
+ * the pool ID; a valid signature from any other key proves nothing.
+ *
+ * @param poolId pool ID from the registration scope, hex with or without 0x
+ * @param verifiedKeys public keys whose signatures verified, hex with or without 0x
+ */
+export function isSignedByPoolColdKey(poolId: string, verifiedKeys: string[]): boolean {
+    const target = normalizeHex(poolId).toLowerCase();
+    return verifiedKeys.some((key) => getHash(normalizeHex(key), 28) === target);
+}
+
 export function normalizeForSignature(payload: object, hash: boolean = true) {
     const payloadMap = jsToMap(clone(payload));
     const payloadCborHex = cbor.encode(payloadMap).toString('hex');

@@ -1,5 +1,5 @@
 import cbor from 'cbor';
-import { validateCip88, verifyCip88Signatures, getHash } from '../lib/cip88';
+import { validateCip88, verifyCip88Signatures, getHash, isSignedByPoolColdKey } from '../lib/cip88';
 import { CertificateRecord, CertificateStatus } from '../models/certificate';
 import { ProviderEvent } from '../providers/provider';
 import { InMemoryCertificateStore } from './certificate-service';
@@ -131,6 +131,14 @@ export async function ingestProviderEvents(
         ingestionErrors.push(...(sigResult.errors || []));
       } else if (sigResult.status === 'unsupported' && status === 'valid') {
         status = 'unparsed';
+      }
+
+      if (status === 'valid' && validation.data.scope.scopeType === 'stake_pool') {
+        const poolId = validation.data.scope.poolId;
+        if (!poolId || !isSignedByPoolColdKey(poolId, signatureVerifiedBy ?? [])) {
+          status = 'invalid';
+          ingestionErrors.push('no witness signed by the pool cold key');
+        }
       }
 
       if (
