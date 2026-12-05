@@ -1,4 +1,4 @@
-import { LabelItem, ProviderClient, TxNotFoundError, TxPosition } from './provider';
+import { LabelItem, ProviderClient, TipInfo, TxNotFoundError, TxPosition } from './provider';
 
 type SupportedNetwork = 'mainnet' | 'preprod' | 'preview';
 
@@ -21,6 +21,8 @@ export interface BlockfrostConfig {
   requestTimeoutMs?: number;
   /** First wait after a 429 when the answer has no Retry-After; doubles up to 16 times this. Default 1000. */
   rateLimitBackoffMs?: number;
+  /** Reported as the provider's name and recorded on stored rows. Demeter's Blockfrost-compatible API uses 'demeter'. Default 'blockfrost'. */
+  name?: 'blockfrost' | 'demeter';
   /** Receives the warning when the configured page size is clamped. Defaults to console.warn. */
   warn?: (message: string) => void;
   projectId: string;
@@ -54,19 +56,25 @@ const NETWORK_BASE: Record<SupportedNetwork, string> = {
 };
 
 export class BlockfrostProvider implements ProviderClient {
-  public readonly name = 'blockfrost';
-  private readonly config: Required<Omit<BlockfrostConfig, 'warn' | 'baseUrl' | 'rateLimitBackoffMs' | 'requestTimeoutMs'>>;
+  public readonly name: 'blockfrost' | 'demeter';
+  private readonly config: Required<Omit<BlockfrostConfig, 'warn' | 'baseUrl' | 'name' | 'rateLimitBackoffMs' | 'requestTimeoutMs'>>;
+  /** Words and setting names in messages: "Blockfrost" and BLOCKFROST_*, or "Demeter" and DEMETER_*. */
+  private readonly label: string;
+  private readonly prefix: string;
   private readonly delayMs: number;
   private readonly baseUrl: string;
   private readonly backoffMs: number;
   private readonly timeoutMs: number;
 
   constructor(config: BlockfrostConfig) {
+    this.name = config.name ?? 'blockfrost';
+    this.label = this.name === 'demeter' ? 'Demeter' : 'Blockfrost';
+    this.prefix = this.name.toUpperCase();
     if (!config.projectId) {
-      throw new Error('Blockfrost projectId required');
+      throw new Error(`${this.label} projectId required`);
     }
     if (config.pageSize !== undefined && config.pageSize > MAX_PAGE_SIZE) {
-      (config.warn ?? console.warn)(`Blockfrost page size ${config.pageSize} exceeds the maximum of ${MAX_PAGE_SIZE}; using ${MAX_PAGE_SIZE} (BLOCKFROST_PAGE_SIZE)`);
+      (config.warn ?? console.warn)(`${this.label} page size ${config.pageSize} exceeds the maximum of ${MAX_PAGE_SIZE}; using ${MAX_PAGE_SIZE} (${this.prefix}_PAGE_SIZE)`);
     }
     this.config = {
       metadataKey: config.metadataKey,
@@ -101,8 +109,8 @@ export class BlockfrostProvider implements ProviderClient {
       }
       if (!res.ok) {
         const body = await res.text();
-        const hint = res.status === 400 && /scan limit/i.test(body) ? ` (the API limits page x count on a listing; lower BLOCKFROST_PAGE_SIZE or see the README on provider limits)` : '';
-        const err: any = new Error(`Blockfrost error ${res.status}: ${body}${hint}`);
+        const hint = res.status === 400 && /scan limit/i.test(body) ? ` (the API limits page x count on a listing; lower ${this.prefix}_PAGE_SIZE or see the README on provider limits)` : '';
+        const err: any = new Error(`${this.label} error ${res.status}: ${body}${hint}`);
         err.status = res.status;
         throw err;
       }
@@ -146,14 +154,21 @@ export class BlockfrostProvider implements ProviderClient {
     }));
   }
 
-  async getTip(): Promise<{ height: number; slot: number }> {
-    const block = await this.fetchJson<{ height: number; slot: number }>(`${this.baseUrl}/blocks/latest`);
+  async getTip(): Promise<TipInfo> {
+    const block = await this.fetchJson<{ height: number; slot: number; time?: number }>(`${this.baseUrl}/blocks/latest`);
     await this.sleep(this.delayMs);
-    return { height: block.height, slot: block.slot };
+    return { height: block.height, slot: block.slot, ...(typeof block.time === 'number' ? { time: block.time } : {}) };
   }
 
   getPageSize(): number {
     return this.config.pageSize;
+  }
+
+  /** The network magic of the chain this API serves (genesis), to tell a base URL on another network. */
+  async getNetworkMagic(): Promise<number | undefined> {
+    const genesis = await this.fetchJson<{ network_magic?: number }>(`${this.baseUrl}/genesis`);
+    await this.sleep(this.delayMs);
+    return typeof genesis?.network_magic === 'number' ? genesis.network_magic : undefined;
   }
 
   async fetchNativeScript(policyId: string): Promise<unknown | null> {

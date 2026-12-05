@@ -1,4 +1,4 @@
-import { LabelItem, ProviderClient, SkipKnown, TxNotFoundError, TxPosition } from './provider';
+import { LabelItem, ProviderClient, SkipKnown, TipInfo, TxNotFoundError, TxPosition } from './provider';
 
 type SupportedNetwork = 'mainnet' | 'preprod' | 'preview';
 
@@ -178,12 +178,19 @@ export class KoiosProvider implements ProviderClient {
     return cache;
   }
 
-  async getTip(): Promise<{ height: number; slot: number }> {
-    const rows = await this.requestArray<{ block_height?: number; block_no?: number; abs_slot: number }>('/tip');
+  /** The network magic of the chain this API serves (genesis), to tell a base URL on another network. */
+  async getNetworkMagic(): Promise<number | undefined> {
+    const rows = await this.requestArray<{ networkmagic?: string | number }>('/genesis');
+    const magic = Number(rows[0]?.networkmagic);
+    return Number.isFinite(magic) ? magic : undefined;
+  }
+
+  async getTip(): Promise<TipInfo> {
+    const rows = await this.requestArray<{ block_height?: number; block_no?: number; abs_slot: number; block_time?: number }>('/tip');
     const tip = rows[0];
     const height = tip?.block_height ?? tip?.block_no;
     if (height === undefined || tip.abs_slot === undefined) throw new Error('Koios /tip answered without a block height and slot');
-    return { height, slot: tip.abs_slot };
+    return { height, slot: tip.abs_slot, ...(typeof tip.block_time === 'number' ? { time: tip.block_time } : {}) };
   }
 
   async listPage(page: number, order: 'asc' | 'desc', count: number, skipKnown?: SkipKnown): Promise<LabelItem[]> {

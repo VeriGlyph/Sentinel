@@ -1,5 +1,5 @@
 import { CertificateRecord } from '../models/certificate';
-import { LabelItem, ProviderCheckpoint, ProviderClient, ProviderEvent, TxNotFoundError, TxPosition } from '../providers/provider';
+import { EmptyListingError, FailoverProvider, LabelItem, ProviderCheckpoint, ProviderClient, ProviderEvent, TxNotFoundError, TxPosition } from '../providers/provider';
 import { ingestProviderEvents, NativeScriptResolver, scopeIdOfEvent } from './certificate-ingestion';
 import { applyScopeChange, ScopeChange, ScriptUnavailableError } from './rejudge';
 import { InMemoryCertificateStore } from './certificate-service';
@@ -92,6 +92,14 @@ export class Follower {
   /** Where the next rollback check resumes through the window rows, when it cannot look up all of them. */
   private lookupOffset = 0;
   private readonly now: () => number;
+  /** Set when the provider fails over between members; the follower then runs each poll and rollback check on one member at a time. */
+  private readonly failover: FailoverProvider | undefined;
+  /** The member that served the last poll; a cursor saved from another member's listing means nothing to this one. */
+  private lastMember: string | undefined;
+  /** The backfill cursor each member reached; a member resumes its own and never uses another's, because members cut pages differently. */
+  private readonly memberCursors = new Map<string, number>();
+  /** The member whose listing the current cursor counts pages of; none for a cursor restored from a saved checkpoint. */
+  private cursorOwner: string | undefined;
   private lastReconcile: number | undefined;
 
   constructor(
@@ -111,6 +119,34 @@ export class Follower {
     this.rollbackCheckIntervalMs = options.rollbackCheckIntervalMs ?? 3_600_000;
     this.rollbackConfirmMs = options.rollbackConfirmMs ?? 900_000;
     this.now = options.now ?? Date.now;
+    const maybe = provider as Partial<FailoverProvider>;
+    this.failover = typeof maybe.run === 'function' ? (provider as FailoverProvider) : undefined;
+  }
+
+  /** Runs `fn` on one provider member, repeating it on the next member when this one fails. Without failover it is just `fn`. */
+  private onMember<T>(fn: (member: string) => Promise<T>, poll = false): Promise<T> {
+    if (!this.failover) return fn('');
+    return this.failover.run((member) => {
+      if (poll) this.switchedTo(member);
+      return fn(member);
+    });
+  }
+
+  /**
+   * Another member cuts pages differently, so each member keeps its own page cursor: it resumes where it stopped
+   * (page 1 for a member that has not walked yet), and the walk is judged by stored hash, so a member that
+   * restarts behind the stored frontier only re-reads known pages. Positions fetched through the previous member
+   * are dropped.
+   */
+  private switchedTo(member: string) {
+    if (this.lastMember !== undefined && member !== this.lastMember) {
+      if (this.cursorOwner === this.lastMember) this.memberCursors.set(this.lastMember, this.checkpoint.cursor ?? 1);
+      this.checkpoint = { ...this.checkpoint, cursor: this.memberCursors.get(member) ?? 1 };
+      this.cursorOwner = member;
+      this.positions.clear();
+      this.options.log?.('provider member changed; resuming that member\'s own walk', { from: this.lastMember, to: member, cursor: this.checkpoint.cursor });
+    }
+    this.lastMember = member;
   }
 
   getMode() {
@@ -124,7 +160,7 @@ export class Follower {
   async step(): Promise<StepResult> {
     const starting = this.mode === 'start';
     try {
-      return await this.poll();
+      return await this.onMember(() => this.poll(), true);
     } finally {
       if (!starting) await this.rollbackCheckIfDue();
     }
@@ -139,7 +175,10 @@ export class Follower {
       this.mode = caughtUp ? 'tip' : 'backfill';
       // The saved cursor is a hint from a run with possibly another page size or listing; the stored-hash
       // filter makes a walk from page 1 cheap, and it keeps the backfill in chain order.
-      if (!caughtUp) this.checkpoint = { ...this.checkpoint, cursor: 1 };
+      if (!caughtUp) {
+        this.checkpoint = { ...this.checkpoint, cursor: 1 };
+        this.cursorOwner = this.lastMember;
+      }
       this.options.log?.('follower started', { mode: this.mode });
       if (caughtUp) return { atTip: true, listed: newest.length, ingested: 0 };
     }
@@ -147,13 +186,20 @@ export class Follower {
   }
 
   /** Lists a page, letting a provider that loads payloads separately skip the ones already stored or remembered. */
-  private list(page: number, order: 'asc' | 'desc', count: number, payloadsUnneeded = false): Promise<LabelItem[]> {
-    return this.provider.listPage(page, order, count, async (hashes) => {
+  private async list(page: number, order: 'asc' | 'desc', count: number, payloadsUnneeded = false): Promise<LabelItem[]> {
+    const items = await this.provider.listPage(page, order, count, async (hashes) => {
       if (payloadsUnneeded) return new Set(hashes);
       const stored = await this.store.getStoredTxHashes(hashes);
       for (const h of hashes) if (this.remembered.has(h)) stored.add(h);
       return stored;
     });
+    // With another member to turn to, a listing that is empty while rows are stored is a failed member.
+    if (this.failover && page === 1 && items.length === 0 && (await this.store.countInService()) > 0) {
+      const err = new EmptyListingError(this.provider.name);
+      this.failover.noteFailure(err);
+      throw err;
+    }
+    return items;
   }
 
   private async known(items: LabelItem[]): Promise<Set<string>> {
@@ -270,6 +316,7 @@ export class Follower {
           this.options.log?.('tip walk reached its page bound; backfilling', { pages: this.maxTipPages });
           this.mode = 'backfill';
           this.checkpoint = { ...this.checkpoint, cursor: 1 };
+          this.cursorOwner = this.lastMember;
           return { atTip: false, listed, ingested: 0 };
         }
         const items = await this.list(page, 'desc', this.tipCount);
@@ -317,6 +364,7 @@ export class Follower {
     try {
       return await this.reconcile();
     } catch (err) {
+      this.failover?.noteFailure(err);
       (this.options.warn ?? this.options.log)?.('reconciliation sweep failed; retrying at the next interval', {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -387,11 +435,39 @@ export class Follower {
     const startedAt = this.now();
     this.lastRollbackCheck = startedAt;
     try {
-      await this.rollbackCheck(startedAt);
+      await this.onMember((member) => this.rollbackAttempt(startedAt, member));
     } catch (err) {
       (this.options.warn ?? this.options.log)?.('rollback check failed; retrying at the next interval', {
         error: err instanceof Error ? err.message : String(err),
       });
+    }
+  }
+
+  /**
+   * One attempt of the rollback check. An attempt that fails and is repeated on another member leaves no trace: the
+   * counters that rotate the lookups and the index fill, and the first sightings, are put back.
+   */
+  private async rollbackAttempt(startedAt: number, member: string): Promise<void> {
+    if (!this.failover) return this.rollbackCheck(startedAt);
+    this.options.log?.('rollback check', { member });
+    const before = {
+      checkRuns: this.checkRuns,
+      lookupOffset: this.lookupOffset,
+      indexCursor: this.indexCursor,
+      skip: new Map(this.indexSkipUntil),
+      pending: new Map(this.pendingRetirements),
+    };
+    try {
+      await this.rollbackCheck(startedAt);
+    } catch (err) {
+      this.checkRuns = before.checkRuns;
+      this.lookupOffset = before.lookupOffset;
+      this.indexCursor = before.indexCursor;
+      this.indexSkipUntil.clear();
+      for (const [k, v] of before.skip) this.indexSkipUntil.set(k, v);
+      this.pendingRetirements.clear();
+      for (const [k, v] of before.pending) this.pendingRetirements.set(k, v);
+      throw err;
     }
   }
 
@@ -473,6 +549,7 @@ export class Follower {
         if (err instanceof TxNotFoundError) {
           if (listed.has(row.txHash)) warn?.('a listed registration was not found by the position lookup; keeping it', { txHash: row.txHash });
         } else {
+          this.failover?.noteFailure(err);
           warn?.('could not look up a stored registration; leaving it for the next run', {
             txHash: row.txHash,
             error: err instanceof Error ? err.message : String(err),
@@ -500,6 +577,7 @@ export class Follower {
           if (differs(row, to)) moved(row, to); // the listing glitched; the row stays
         } catch (err) {
           if (!(err instanceof TxNotFoundError)) {
+            this.failover?.noteFailure(err);
             warn?.('could not look up a stored registration; leaving it for the next run', {
               txHash: row.txHash,
               error: err instanceof Error ? err.message : String(err),
@@ -529,6 +607,7 @@ export class Follower {
     for (const id of [...this.pendingRetirements.keys()]) if (!ready.has(id)) this.pendingRetirements.delete(id);
 
     const retired: string[] = [];
+    let memberFailure: unknown;
     let rejudged = 0;
     if (scopeless.retire.length) {
       await this.store.markRolledBack(scopeless.retire);
@@ -546,6 +625,9 @@ export class Follower {
         for (const id of c.retire ?? []) this.pendingRetirements.delete(id);
         rejudged += result.rejudged;
       } catch (err) {
+        // A script lookup that failed on the member counts against it, and the check is repeated on the next member
+        // once the other scopes are done; a store error does not.
+        if (this.failover?.noteFailure(err)) memberFailure ??= err;
         warn?.('could not apply a rollback change to a scope; it stays as it was until the next run', {
           scopeId,
           error: err instanceof Error ? err.message : String(err),
@@ -556,6 +638,7 @@ export class Follower {
     if (changes.size || scopeless.moves.length) {
       this.options.log?.('rollback check applied', { retired: retired.length, rejudged, moved: scopeless.moves.length });
     }
+    if (memberFailure !== undefined) throw memberFailure;
   }
 
   /** Rows without a block index, from where the last run stopped, leaving out those that recently could not be placed. */

@@ -1,0 +1,147 @@
+import { BlockfrostProvider } from '../src/providers/blockfrost';
+import { FallbackProvider } from '../src/providers/fallback';
+import { InMemoryCertificateStore } from '../src/services/certificate-service';
+import { Follower } from '../src/services/follower';
+import { h, Member, policyPayload, poolPayload, START, Tx } from './helpers/fake-member';
+
+// Corroboration of a retirement by a second member, the cadence of the check, network verification and per-member cursors.
+
+const rows = async (store: InMemoryCertificateStore) => Object.fromEntries((await store.getCertificates()).map((r) => [r.txHash.slice(-2), `${r.status}:${r.provider}`]));
+const poolTx = (i: number, height: number): Tx => ({ hash: h(i), height, slot: height * 20, index: 0, payload: poolPayload(i) });
+const policyTx = (i: number, height: number): Tx => ({ hash: h(i), height, slot: height * 20, index: 0, payload: policyPayload(i) });
+
+describe('failover corroboration and network checks', () => {
+  let clock: number;
+  const warns: { msg: string; info?: Record<string, unknown> }[] = [];
+  const errors: { msg: string; info?: Record<string, unknown> }[] = [];
+  const warn = (msg: string, info?: Record<string, unknown>) => warns.push({ msg, info });
+  const error = (msg: string, info?: Record<string, unknown>) => errors.push({ msg, info });
+  beforeEach(() => {
+    clock = START;
+    warns.length = 0;
+    errors.length = 0;
+  });
+  const hourly = { rollbackCheckIntervalMs: 3_600_000 };
+  const checkCycle = async (f: Follower) => {
+    clock += 3_600_000;
+    await f.step();
+    clock += 16 * 60_000;
+    await f.step();
+  };
+
+  describe('verifying a member\'s network', () => {
+    function rig(magicB: (b: Member) => void) {
+      const ours = [1, 2].map((i) => poolTx(i, 100 + i));
+      const theirs = [90, 91, 92].map((i) => poolTx(i, 9_000_000 + i));
+      const a = new Member('koios', ours, 10, () => clock);
+      a.magic = 1;
+      const b = new Member('demeter', theirs, 10, () => clock);
+      magicB(b);
+      const store = new InMemoryCertificateStore();
+      const fb = new FallbackProvider([a, b], { now: () => clock, warn, error, networkMagic: 1 });
+      const f = new Follower(fb, store, { now: () => clock, warn: () => undefined, rollbackCheckIntervalMs: 0, reconcileIntervalMs: 0 });
+      return { a, b, store, f };
+    }
+
+    it('a member whose genesis answer lacks the magic cannot serve', async () => {
+      const r = rig((b) => (b.magic = undefined));
+      await r.f.step();
+      r.a.failList = () => true;
+      await expect(r.f.step()).rejects.toThrow();
+      expect(Object.keys(await rows(r.store)).sort()).toEqual(['01', '02']);
+      expect(errors.some((e) => e.info?.member === 'demeter')).toBe(true);
+    });
+
+    it('a member whose genesis errors cannot serve until it answers, is logged at error, and is verified once it does', async () => {
+      const r = rig((b) => {
+        b.magicError = new Error('Demeter error 404: not found');
+        b.chain = [1, 2].map((i) => poolTx(i, 100 + i)).concat([poolTx(3, 110)]);
+      });
+      await r.f.step();
+      r.a.failList = () => true;
+      for (let i = 0; i < 2; i++) {
+        clock += 400_000;
+        await r.f.step().catch(() => undefined);
+      }
+      expect(r.b.calls.filter((c) => c.startsWith('list')).length).toBe(0);
+      expect(errors.filter((e) => e.info?.member === 'demeter').length).toBeGreaterThanOrEqual(2);
+      r.b.magicError = undefined;
+      r.b.magic = 1;
+      clock += 400_000;
+      await r.f.step();
+      expect((await rows(r.store))['03']).toBe('valid:demeter');
+    });
+
+    it('a verified member whose genesis later errors keeps serving and is not cooled down', async () => {
+      const r = rig((b) => {
+        b.magic = 1;
+        b.chain = [1, 2].map((i) => poolTx(i, 100 + i)).concat([poolTx(3, 110)]);
+      });
+      r.a.failList = () => true;
+      await r.f.step(); // demeter verified and serves
+      expect(r.b.magicCalls).toBe(1);
+      r.b.magicError = new Error('genesis 500');
+      clock += 400_000;
+      r.b.chain.push(poolTx(4, 111));
+      await r.f.step();
+      expect((await rows(r.store))['04']).toBe('valid:demeter');
+      expect(warns.some((w) => w.msg.startsWith('provider member failed') && w.info?.member === 'demeter')).toBe(false);
+      expect(errors.some((e) => e.info?.member === 'demeter')).toBe(true);
+    });
+
+    it('a verified member that later reports another network is banned', async () => {
+      const r = rig((b) => {
+        b.magic = 1;
+        b.chain = [1, 2].map((i) => poolTx(i, 100 + i));
+      });
+      r.a.failList = () => true;
+      await r.f.step();
+      r.b.magic = 764824073;
+      clock += 400_000;
+      await expect(r.f.step()).rejects.toThrow();
+      expect(errors.some((e) => e.info?.member === 'demeter' && e.info?.networkMagic === 764824073)).toBe(true);
+    });
+  });
+
+  it('after a restart a member never resumes a cursor saved by an unknown member', async () => {
+    const chain: Tx[] = Array.from({ length: 6 }, (_, i) => poolTx(i + 1, 100 + i));
+    const a = new Member('koios', chain, 2, () => clock);
+    const b = new Member('demeter', chain, 2, () => clock);
+    const store = new InMemoryCertificateStore();
+    const seed = new Follower(a, store, { now: () => clock, rollbackCheckIntervalMs: 0, reconcileIntervalMs: 0 });
+    for (let i = 0; i < 10; i++) if ((await seed.step()).atTip && seed.getMode() === 'tip') break;
+    const fb = new FallbackProvider([a, b], { now: () => clock, warn });
+    const f = new Follower(fb, store, { now: () => clock, warn, log: () => undefined, rollbackCheckIntervalMs: 0, reconcileIntervalMs: 0, maxTipPages: 1, tipCount: 2 }, { cursor: 37 });
+    await f.step();
+    a.failList = () => true;
+    await f.step();
+    a.failList = undefined;
+    for (let i = 7; i <= 12; i++) chain.push(poolTx(i, 100 + i));
+    b.failList = (p) => p >= 2;
+    await f.step().catch(() => undefined);
+    clock += 400_000;
+    a.calls = [];
+    await f.step().catch(() => undefined);
+    expect(a.calls).not.toContain('list:asc:37');
+  });
+
+  it('one call spends at most a minute backing off, however long Retry-After asks', async () => {
+    jest.useFakeTimers();
+    const realFetch = global.fetch;
+    let requests = 0;
+    global.fetch = (async () => {
+      requests++;
+      return new Response('slow down', { status: 429, headers: { 'retry-after': '60' } });
+    }) as typeof fetch;
+    try {
+      const p = new BlockfrostProvider({ name: 'demeter', projectId: 'k', network: 'preprod', metadataKey: 867, rateLimitPerSecond: 1000 });
+      const result = p.getTip().catch((e) => e);
+      for (let i = 0; i < 20; i++) await jest.advanceTimersByTimeAsync(61_000);
+      expect(((await result) as { status?: number }).status).toBe(429);
+      expect(requests).toBeLessThanOrEqual(2);
+    } finally {
+      global.fetch = realFetch;
+      jest.useRealTimers();
+    }
+  });
+});
