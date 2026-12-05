@@ -36,6 +36,11 @@ export interface FollowerOptions {
   rollbackConfirmMs?: number;
   /** Position lookups the rollback check may make per run for valid rows inside the window; the rest wait for the next run. Default 200. */
   maxPositionLookups?: number;
+  /**
+   * Judges stored verdicts again under the current rules; true once it has recorded that it is done. Set while the start-up
+   * re-judge could not finish, it is retried each time the rollback check runs, until it returns true.
+   */
+  retryRejudge?: () => Promise<boolean>;
   now?: () => number;
   /** Called after a step that ingested or moved the cursor, so a restart resumes there. */
   saveCheckpoint?: (checkpoint: ProviderCheckpoint) => Promise<void>;
@@ -84,6 +89,8 @@ export class Follower {
   /** Rows that passed every guard once, by row id, with the time it first happened. Forgotten on restart, which only delays retirement. */
   private readonly pendingRetirements = new Map<string, number>();
   private checkRuns = 0;
+  /** True while the re-judge of stored verdicts is unfinished and `retryRejudge` is set. */
+  private rejudgePending: boolean;
   /** The last row the lazy block index fill looked at, so the next run goes on from there. */
   private indexCursor: { height: number; id: string } | undefined;
   /** Rows the index fill could not place, by row id, until the check run number after which they are tried again. */
@@ -108,6 +115,7 @@ export class Follower {
     checkpoint?: ProviderCheckpoint
   ) {
     this.checkpoint = { cursor: checkpoint?.cursor ?? 1, lastTxHash: checkpoint?.lastTxHash };
+    this.rejudgePending = !!options.retryRejudge;
     this.tipCount = options.tipCount ?? 5;
     this.maxTipPages = options.maxTipPages ?? 20;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 3_600_000;
@@ -433,10 +441,24 @@ export class Follower {
     if (sinceLast < this.rollbackCheckIntervalMs && !confirming) return;
     const startedAt = this.now();
     this.lastRollbackCheck = startedAt;
+    await this.retryRejudgeIfPending();
     try {
       await this.onMember((member) => this.rollbackAttempt(startedAt, member));
     } catch (err) {
       (this.options.warn ?? this.options.log)?.('rollback check failed; retrying at the next interval', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** Runs the pending re-judge of stored verdicts on the rollback check's schedule; a failure is logged and tried again at the next check. */
+  private async retryRejudgeIfPending(): Promise<void> {
+    if (!this.rejudgePending || !this.options.retryRejudge) return;
+    try {
+      const retry = this.options.retryRejudge;
+      this.rejudgePending = !(await this.onMember(() => retry()));
+    } catch (err) {
+      (this.options.warn ?? this.options.log)?.('judging stored verdicts again failed; retrying at the next rollback check', {
         error: err instanceof Error ? err.message : String(err),
       });
     }
