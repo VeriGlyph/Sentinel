@@ -1,4 +1,4 @@
-import { EmptyListingError, FailoverProvider, LabelItem, ProviderClient, SkipKnown, TipInfo, TxNotFoundError, TxPosition } from './provider';
+import { CrossCheck, EmptyListingError, FailoverProvider, LabelItem, ProviderClient, SkipKnown, TipInfo, TxNotFoundError, TxPosition } from './provider';
 
 export type FallbackMember = ProviderClient & {
   fetchNativeScript?(policyId: string): Promise<unknown | null>;
@@ -34,6 +34,12 @@ interface MemberState {
 interface RunInfo {
   /** The first failure of the member serving this run that the run's caller handled itself. */
   failure?: unknown;
+  /** Tips of other members read by cross-checks in this run. */
+  tips: Map<string, TipInfo>;
+  /** Whether a lookup that should succeed did, per other member, in this run. */
+  proven: Map<string, boolean>;
+  /** Members this run has used, the current one included. */
+  tried: Set<string>;
 }
 
 const reason = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -280,7 +286,7 @@ export class FallbackProvider implements FailoverProvider {
       tried.add(m.name);
       this.current = m;
       this.noteSwitch(m);
-      const info: RunInfo = {};
+      const info: RunInfo = { tips: new Map(), proven: new Map(), tried };
       this.runInfo = info;
       try {
         const out = await fn(m.name);
@@ -296,5 +302,60 @@ export class FallbackProvider implements FailoverProvider {
         this.runInfo = undefined;
       }
     }
+  }
+
+  /**
+   * Whether `m` shows that its "not found" means something: a transaction the run's member lists and stores, looked up
+   * successfully on `m` in this run. A member that answers not found to everything proves nothing.
+   */
+  private async proves(m: FallbackMember, proofs: TxPosition[]): Promise<boolean> {
+    const seen = this.runInfo?.proven.get(m.name);
+    if (seen !== undefined) return seen;
+    let ok = false;
+    for (const p of proofs.slice(0, 3)) {
+      try {
+        await this.call(() => m.fetchTx(p.txHash));
+        ok = true;
+        break;
+      } catch (err) {
+        if (!(err instanceof TxNotFoundError)) throw err;
+      }
+    }
+    this.runInfo?.proven.set(m.name, ok);
+    return ok;
+  }
+
+  async crossCheck(txHash: string, deepEnough: (tip: TipInfo) => boolean, proofs: TxPosition[] = []): Promise<CrossCheck> {
+    // A member that failed earlier in this same run (on its script endpoint, say) still answered the lookups of this
+    // check, each paired with its own tip and proof from this call, so it is asked again like one that is not cooling.
+    const others = this.members.filter((m) => m !== this.current && (!this.cooling(m) || this.runInfo?.tried.has(m.name)) && !this.banned.has(m.name));
+    let corroborated = false;
+    for (const m of others) {
+      try {
+        await this.ensureNetwork(m);
+        let tip = this.runInfo?.tips.get(m.name);
+        if (!tip) {
+          tip = await this.call(() => m.getTip());
+          this.runInfo?.tips.set(m.name, tip);
+        }
+        // A member whose tip is stale cannot say what is on the chain now: it does not answer.
+        const lag = this.stale(tip);
+        if (lag !== undefined) {
+          this.fail(m, `tip block is ${Math.round(lag)} seconds old during a cross-check, over the limit of ${this.maxLagSeconds}`, new Set());
+          continue;
+        }
+        try {
+          const position = await this.call(() => m.fetchTx(txHash));
+          return { found: { position, provider: m.name }, corroborated: false };
+        } catch (err) {
+          if (!(err instanceof TxNotFoundError)) throw err;
+          if (deepEnough(tip) && (await this.proves(m, proofs))) corroborated = true;
+        }
+      } catch (err) {
+        if (err instanceof NetworkMismatchError) continue;
+        this.fail(m, `cross-check failed: ${reason(err)}`, new Set());
+      }
+    }
+    return { corroborated };
   }
 }

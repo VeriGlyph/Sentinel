@@ -319,6 +319,87 @@ function suite(name: string, makeStore: () => Promise<AnyStore>, cleanup: (store
       });
     });
 
+    describe('rollback cross-check', () => {
+      const rollbackOptions: FollowerOptions = { rollbackCheckIntervalMs: 1000, rollbackConfirmMs: 1000, rollbackWindowBlocks: 2160 };
+      const check = async (follower: Follower) => {
+        clock += 2000;
+        await follower.step();
+      };
+      async function settled() {
+        const r = rig(5, { follower: rollbackOptions, sizes: [2, 2] });
+        await r.run();
+        await check(r.follower); // the first check runs on a healthy chain
+        r.a.calls.length = 0;
+        r.b.calls.length = 0;
+        return r;
+      }
+
+      it('retires a row after two confirmations when both members cannot find it', async () => {
+        const r = await settled();
+        r.a.gone.add(h(5));
+        r.b.gone.add(h(5));
+        await check(r.follower);
+        expect((await statuses(store))[h(5)]).toBe('valid');
+        expect(warns.some((w) => /retired if it is still missing/.test(w.msg))).toBe(true);
+        await check(r.follower);
+        expect((await statuses(store))[h(5)]).toBe('rolled_back');
+        expect((await statuses(store))[h(4)]).toBe('valid');
+      });
+
+      it('keeps the row, at the second member position, when the second member finds it', async () => {
+        const r = await settled();
+        r.a.gone.add(h(5));
+        r.b.moved.set(h(5), { height: 1200, slot: 24000 });
+        await check(r.follower);
+        await check(r.follower);
+        await check(r.follower);
+        const row = (await store.getCertificates({ txHash: h(5) }))[0];
+        expect(row.status).toBe('valid');
+        expect(row.blockHeight).toBe(1200);
+        expect(row.slot).toBe(24000);
+      });
+
+      it('does not advance when the second member errors, and retires once it answers again', async () => {
+        const r = await settled();
+        r.a.gone.add(h(5));
+        r.b.gone.add(h(5));
+        r.b.failFetch = (hash) => hash === h(5);
+        for (let i = 0; i < 3; i++) await check(r.follower);
+        expect((await statuses(store))[h(5)]).toBe('valid');
+        expect(warns.some((w) => /retired if it is still missing/.test(w.msg))).toBe(false);
+        expect(warns.some((w) => /no other provider confirms/.test(w.msg))).toBe(true);
+        r.b.failFetch = undefined;
+        clock += 400_000; // the second member's cool-down ends
+        await check(r.follower);
+        await check(r.follower);
+        expect((await statuses(store))[h(5)]).toBe('rolled_back');
+      });
+
+      it('does not advance while the second member is cooling down', async () => {
+        const r = await settled();
+        r.a.gone.add(h(5));
+        r.b.gone.add(h(5));
+        // The primary fails a poll, which cools it down; the secondary serves from then on, and the only other member is cooling.
+        r.a.failList = () => true;
+        await check(r.follower);
+        r.a.failList = undefined;
+        await check(r.follower);
+        await check(r.follower);
+        expect((await statuses(store))[h(5)]).toBe('valid');
+      });
+
+      it('does not advance when the second member is not far enough past the row', async () => {
+        const r = await settled();
+        r.a.gone.add(h(5));
+        r.b.gone.add(h(5));
+        r.b.tipAhead = -1000; // its tip is below the row
+        await check(r.follower);
+        await check(r.follower);
+        expect((await statuses(store))[h(5)]).toBe('valid');
+        expect(warns.some((w) => /no other provider confirms/.test(w.msg))).toBe(true);
+      });
+    });
+
     describe('rows record the supplying member', () => {
       it('records each member for what it supplied, and the group key does not depend on the order', async () => {
         const r = rig(5);

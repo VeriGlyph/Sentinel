@@ -29,6 +29,159 @@ describe('failover corroboration and network checks', () => {
     await f.step();
   };
 
+  describe('proof material for the cross-check', () => {
+    const chain = (secondHeight: number): Tx[] => [poolTx(1, 1000), poolTx(2, secondHeight), poolTx(3, 9000)];
+    function rig(secondHeight: number, tipAhead: number) {
+      const c = chain(secondHeight);
+      const a = new Member('koios', c, 10, () => clock);
+      const b = new Member('demeter', c, 10, () => clock);
+      const store = new InMemoryCertificateStore();
+      const fb = new FallbackProvider([a, b], { now: () => clock, warn });
+      const f = new Follower(fb, store, { now: () => clock, warn, reconcileIntervalMs: 0, ...hourly });
+      const roll = async () => {
+        await f.step();
+        await f.step();
+        const rolled = c.filter((t) => t.hash !== h(3));
+        a.chain = rolled;
+        b.chain = rolled;
+        a.tipAhead = tipAhead;
+        b.tipAhead = tipAhead;
+      };
+      return { store, f, roll };
+    }
+
+    it('retires a rolled back registration that is alone in its window', async () => {
+      const r = rig(1100, 9100 - 1100);
+      await r.roll();
+      for (let i = 0; i < 2; i++) await checkCycle(r.f);
+      expect((await rows(r.store))['03']).toBe('rolled_back:koios');
+    });
+
+    it('still retires one with a second registration in the window', async () => {
+      const r = rig(8900, 200);
+      await r.roll();
+      for (let i = 0; i < 2; i++) await checkCycle(r.f);
+      expect((await rows(r.store))['03']).toBe('rolled_back:koios');
+    });
+  });
+
+  describe('a member that fails only on its script endpoint', () => {
+    function rig(members: number) {
+      const c = [1, 2, 3].map((i) => policyTx(i, 1000 + i * 20));
+      const ms = ['koios', 'demeter', 'blockfrost'].slice(0, members).map((n) => new Member(n, c, 10, () => clock));
+      const store = new InMemoryCertificateStore();
+      const fb = new FallbackProvider(ms, { now: () => clock, warn });
+      const f = new Follower(fb, store, { nativeScriptResolver: fb, now: () => clock, warn, reconcileIntervalMs: 0, ...hourly });
+      const roll = async () => {
+        await f.step();
+        await f.step();
+        ms[0].scriptFails = Array.from({ length: 10000 }, (_, i) => i + 1);
+        const rolled = c.filter((t) => t.hash !== h(1));
+        for (const m of ms) m.chain = rolled;
+      };
+      return { ms, store, f, roll };
+    }
+
+    it('with two members both reporting not found, retires after the normal two confirmations, judged again on the member that has the script', async () => {
+      const r = rig(2);
+      await r.roll();
+      await checkCycle(r.f);
+      expect((await rows(r.store))['01']).toBe('rolled_back:koios');
+      expect(r.ms[1].scriptCalls).toBeGreaterThan(0);
+      // The other scopes' rows are untouched.
+      expect((await rows(r.store))['02']).toBe('valid:koios');
+    });
+
+    it('with three members does the same', async () => {
+      const r = rig(3);
+      await r.roll();
+      await checkCycle(r.f);
+      expect((await rows(r.store))['01']).toBe('rolled_back:koios');
+    });
+
+    it('keeps a waiting candidate pending: a check that cannot corroborate does not restart the two confirmations', async () => {
+      const c = [1, 2, 3].map((i) => poolTx(i, 1000 + i * 20));
+      const a = new Member('koios', c, 10, () => clock);
+      const b = new Member('demeter', c, 10, () => clock);
+      const store = new InMemoryCertificateStore();
+      const fb = new FallbackProvider([a, b], { now: () => clock, warn });
+      const f = new Follower(fb, store, { now: () => clock, warn, reconcileIntervalMs: 0, ...hourly });
+      await f.step();
+      await f.step();
+      const rolled = c.filter((t) => t.hash !== h(2));
+      a.chain = rolled;
+      b.chain = rolled;
+      clock += 3_600_000;
+      await f.step(); // first sighting, corroborated
+      b.failFetch = (x) => x === h(2);
+      clock += 3_600_000;
+      await f.step(); // the second member errors: nothing advances, the candidate stays pending
+      expect((await rows(store))['02']).toBe('valid:koios');
+      b.failFetch = undefined;
+      clock += 3_600_000;
+      await f.step(); // the second member answers: the first sighting still counts
+      expect((await rows(store))['02']).toBe('rolled_back:koios');
+    });
+
+    it('drops a pending candidate when its transaction is seen again', async () => {
+      const c = [1, 2, 3].map((i) => poolTx(i, 1000 + i * 20));
+      const a = new Member('koios', c, 10, () => clock);
+      const b = new Member('demeter', c, 10, () => clock);
+      const store = new InMemoryCertificateStore();
+      const fb = new FallbackProvider([a, b], { now: () => clock, warn });
+      const f = new Follower(fb, store, { now: () => clock, warn, reconcileIntervalMs: 0, ...hourly });
+      await f.step();
+      await f.step();
+      const rolled = c.filter((t) => t.hash !== h(2));
+      a.chain = rolled;
+      b.chain = rolled;
+      clock += 3_600_000;
+      await f.step();
+      expect((f as any).pendingRetirements.size).toBe(1);
+      a.chain = c;
+      b.chain = c;
+      clock += 3_600_000;
+      await f.step();
+      expect((f as any).pendingRetirements.size).toBe(0);
+      expect((await rows(store))['02']).toBe('valid:koios');
+    });
+  });
+
+  describe('cadence of the rollback check', () => {
+    it('returns to the normal interval once a candidate only waits for a second member, and one corroborated check retires it when that member answers', async () => {
+      const logs: string[] = [];
+      const c = [1, 2, 3].map((i) => poolTx(i, 1000 + i * 20));
+      const a = new Member('koios', c, 10, () => clock);
+      const b = new Member('demeter', c, 10, () => clock);
+      const store = new InMemoryCertificateStore();
+      const fb = new FallbackProvider([a, b], { now: () => clock, warn });
+      const f = new Follower(fb, store, { now: () => clock, warn, log: (m) => logs.push(m), reconcileIntervalMs: 0, ...hourly });
+      await f.step();
+      await f.step();
+      const rolled = c.filter((t) => t.hash !== h(2));
+      a.chain = rolled;
+      b.chain = rolled;
+      clock += 3_600_000;
+      await f.step(); // first corroborated sighting: pending
+      b.getTip = async () => {
+        throw Object.assign(new Error('demeter down'), { status: 503 });
+      };
+      const before = logs.filter((m) => m === 'rollback check').length;
+      for (let i = 0; i < 6 * 60; i++) {
+        clock += 60_000;
+        await f.step().catch(() => undefined);
+      }
+      const perHour = (logs.filter((m) => m === 'rollback check').length - before) / 6;
+      expect(perHour).toBeLessThanOrEqual(1.5);
+      expect((f as any).pendingRetirements.size).toBe(1);
+      expect((await rows(store))['02']).toBe('valid:koios');
+      b.getTip = Member.prototype.getTip.bind(b);
+      clock += 3_600_000;
+      await f.step();
+      expect((await rows(store))['02']).toBe('rolled_back:koios');
+    });
+  });
+
   describe('verifying a member\'s network', () => {
     function rig(magicB: (b: Member) => void) {
       const ours = [1, 2].map((i) => poolTx(i, 100 + i));

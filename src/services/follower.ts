@@ -120,7 +120,7 @@ export class Follower {
     this.rollbackConfirmMs = options.rollbackConfirmMs ?? 900_000;
     this.now = options.now ?? Date.now;
     const maybe = provider as Partial<FailoverProvider>;
-    this.failover = typeof maybe.run === 'function' ? (provider as FailoverProvider) : undefined;
+    this.failover = typeof maybe.run === 'function' && typeof maybe.crossCheck === 'function' ? (provider as FailoverProvider) : undefined;
   }
 
   /** Runs `fn` on one provider member, repeating it on the next member when this one fails. Without failover it is just `fn`. */
@@ -429,8 +429,14 @@ export class Follower {
   private async rollbackCheckIfDue(): Promise<void> {
     if (this.rollbackCheckIntervalMs <= 0) return;
     const sinceLast = this.lastRollbackCheck === undefined ? Infinity : this.now() - this.lastRollbackCheck;
-    // A candidate waiting for its second look is checked again at the first poll after the confirmation delay.
-    const confirming = this.pendingRetirements.size > 0 && sinceLast >= this.rollbackConfirmMs;
+    // A candidate waiting for its second look is checked again at the first poll after the confirmation delay. With
+    // several members, once a check has run since that delay passed, a candidate that is still pending is waiting for
+    // another member, not for time, and the normal interval applies.
+    const pending = [...this.pendingRetirements.values()];
+    const last = this.lastRollbackCheck ?? -Infinity;
+    const confirming = this.failover
+      ? pending.some((first) => first + this.rollbackConfirmMs > last && this.now() >= first + this.rollbackConfirmMs)
+      : pending.length > 0 && sinceLast >= this.rollbackConfirmMs;
     if (sinceLast < this.rollbackCheckIntervalMs && !confirming) return;
     const startedAt = this.now();
     this.lastRollbackCheck = startedAt;
@@ -569,6 +575,20 @@ export class Follower {
       }
     }
 
+    // Transactions the run's member lists and that are stored, at any height: another member's "not found" counts only
+    // if it finds one of these. Read once, and only when a candidate needs it.
+    let proofsRead: Promise<TxPosition[]> | undefined;
+    const proofsOf = (): Promise<TxPosition[]> =>
+      (proofsRead ??= (async () => {
+        const rows = await this.store.getCertificatesByTxHashes([...listed].slice(-60)); // the deepest listed are the likeliest to be held elsewhere
+        return rows
+          .filter((r) => r.status !== 'rolled_back' && !candidateIds.has(r.id))
+          .sort((a, b) => a.blockHeight - b.blockHeight)
+          .slice(0, 3)
+          .map((r) => ({ txHash: r.txHash, blockHeight: r.blockHeight, slot: r.slot, blockIndex: r.blockIndex }));
+      })());
+    /** Candidates that waited for lack of corroboration: still candidates, so still pending. */
+    const waiting = new Set<string>();
     const ready = new Set<string>();
     if (retireAllowed) {
       for (const row of candidates) {
@@ -592,6 +612,24 @@ export class Follower {
             warn?.('a stored registration is not found, but there is not enough evidence or depth to retire it', { txHash: row.txHash });
             continue;
           }
+          if (this.failover) {
+            // The run's member is not the only one that may say so: with other members configured, one of them must agree.
+            const other = await this.failover.crossCheck(
+              row.txHash,
+              (t) => t.height >= row.blockHeight + MIN_BLOCKS_BEHIND_TIP && t.slot >= row.slot + MIN_SLOTS_BEHIND_TIP,
+              await proofsOf()
+            );
+            if (other.found) {
+              warn?.('a stored registration is not found by one provider but another has it; keeping it', { txHash: row.txHash, provider: other.found.provider });
+              if (differs(row, other.found.position)) moved(row, other.found.position);
+              continue;
+            }
+            if (!other.corroborated) {
+              waiting.add(row.id);
+              warn?.('a stored registration is not found, and no other provider confirms it; retirement waits', { txHash: row.txHash });
+              continue;
+            }
+          }
           ready.add(row.id);
           const first = this.pendingRetirements.get(row.id);
           if (first === undefined) {
@@ -604,7 +642,7 @@ export class Follower {
         }
       }
     }
-    for (const id of [...this.pendingRetirements.keys()]) if (!ready.has(id)) this.pendingRetirements.delete(id);
+    for (const id of [...this.pendingRetirements.keys()]) if (!ready.has(id) && !waiting.has(id)) this.pendingRetirements.delete(id);
 
     const retired: string[] = [];
     let memberFailure: unknown;

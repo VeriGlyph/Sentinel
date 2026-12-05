@@ -92,6 +92,14 @@ export interface CertificateStore {
   getCertificates(filters?: Record<string, unknown>): Promise<CertificateRecord[]>;
 }
 
+/** What other providers say about a transaction the run's provider could not find. */
+export interface CrossCheck {
+  /** Some other provider has the transaction: its position, and who gave it. */
+  found?: { position: TxPosition; provider: string };
+  /** At least one other provider also reports it not found, and its own tip is deep enough past the transaction. */
+  corroborated: boolean;
+}
+
 /**
  * A provider that fails over between members. The follower runs each poll and each rollback check as one `run`, on
  * one member, and the run is repeated on the next member when the first fails. `name` is the member that serves
@@ -104,4 +112,10 @@ export interface FailoverProvider extends ProviderClient {
   run<T>(fn: (member: string) => Promise<T>): Promise<T>;
   /** Records that the current run's member failed in a way the caller handled itself (a swallowed error, an empty listing). Returns whether it counted: an error from the store does not. */
   noteFailure(err: unknown): boolean;
+  /**
+   * Asks the members other than the current one, which are not cooling down, about a transaction the current one could
+   * not find. A member counts only with a fresh tip, and its "not found" only when it also finds one of `proofs`,
+   * transactions the current member lists and stores.
+   */
+  crossCheck(txHash: string, deepEnough: (tip: TipInfo) => boolean, proofs?: TxPosition[]): Promise<CrossCheck>;
 }
