@@ -7,7 +7,7 @@ import { getHash, normalizeForSignature } from '../src/lib/cip88';
 import { hexToBytes } from '../src/lib/hex';
 import { LabelItem, ProviderClient, ProviderEvent, TxNotFoundError } from '../src/providers/provider';
 import { ingestProviderEvents, UNSERIALISABLE_PAYLOAD } from '../src/services/certificate-ingestion';
-import { applyScopeChange, ScriptUnavailableError } from '../src/services/rejudge';
+import { applyScopeChange } from '../src/services/rejudge';
 import { certificatesRouter } from '../src/routes/certificates';
 import { InMemoryCertificateStore } from '../src/services/certificate-service';
 import { PgCertificateStore } from '../src/services/db';
@@ -576,26 +576,24 @@ function suite(name: string, makeStore: () => Promise<AnyStore>, cleanup: (store
       expect(minutes).toBeLessThanOrEqual(15);
     });
 
-    it('stores a re-included native script registration as first ingestion would when its script cannot be fetched', async () => {
+    it('judges a re-included native script registration against the chunks it carries', async () => {
       const key = nacl.sign.keyPair.fromSeed(new Uint8Array(32).fill(79));
       const keyHex = Buffer.from(key.publicKey).toString('hex');
       const scriptCbor = cbor.encode([0, Buffer.from(getHash(keyHex, 28), 'hex')]).toString('hex');
-      const policy = getHash(scriptCbor, 28);
-      const payload: any = { 1: { 1: [0, `0x${policy}`, []], 2: [], 3: [0], 4: 1 }, 2: [[`0x${keyHex}`, '']] };
+      const policy = getHash('00' + scriptCbor, 28);
+      const payload: any = { 1: { 1: [0, `0x${policy}`, [`0x${scriptCbor}`]], 2: [], 3: [0], 4: 1 }, 2: [[`0x${keyHex}`, '']] };
       payload[2][0][1] = `0x${Buffer.from(nacl.sign.detached(hexToBytes(normalizeForSignature(payload[1], false)), key.secretKey)).toString('hex')}`;
       const c = fakeChain(100);
       c.add(1, 0, 10, { payload });
       c.add(9, 0, 15, { payload: { junk: 9 } });
-      const resolver = { fetchNativeScript: jest.fn(async () => null) };
-      const follower = await start(c, { nativeScriptResolver: resolver });
-      expect((await statuses(store))[h(1)]).toBe('unparsed');
+      const follower = await start(c);
+      expect((await statuses(store))[h(1)]).toBe('valid');
       c.gone.add(h(1));
       await sweep(follower);
       expect((await statuses(store))[h(1)]).toBe('rolled_back');
       c.gone.delete(h(1));
       for (let i = 0; i < 3; i++) await check(follower);
-      expect((await statuses(store))[h(1)]).toBe('unparsed'); // back in service, and no longer retried at every poll
-      expect(warn).not.toHaveBeenCalledWith(expect.stringMatching(/could not be fetched/), expect.anything());
+      expect((await statuses(store))[h(1)]).toBe('valid');
     });
 
     it('does not walk the listing when no stored row lies inside the window', async () => {
@@ -707,52 +705,34 @@ function suite(name: string, makeStore: () => Promise<AnyStore>, cleanup: (store
       expect(c.calls.filter((x) => x.startsWith('tx:'))).toEqual([]);
     });
 
-    it('undoes the whole change when a script cannot be fetched while a scope is judged again', async () => {
+    it('undoes the whole change when the store fails while a scope is judged again', async () => {
       const key = nacl.sign.keyPair.fromSeed(new Uint8Array(32).fill(78));
       const keyHex = Buffer.from(key.publicKey).toString('hex');
       const scriptCbor = cbor.encode([0, Buffer.from(getHash(keyHex, 28), 'hex')]).toString('hex');
-      const policy = getHash(scriptCbor, 28);
+      const policy = getHash('00' + scriptCbor, 28);
       const event = (n: number): ProviderEvent => {
-        const payload: any = { 1: { 1: [0, `0x${policy}`, []], 2: [], 3: [0], 4: n }, 2: [[`0x${keyHex}`, '']] };
+        const payload: any = { 1: { 1: [0, `0x${policy}`, [`0x${scriptCbor}`]], 2: [], 3: [0], 4: n }, 2: [[`0x${keyHex}`, '']] };
         const sig = nacl.sign.detached(hexToBytes(normalizeForSignature(payload[1], false)), key.secretKey);
         payload[2][0][1] = `0x${Buffer.from(sig).toString('hex')}`;
         return { txHash: h(n), blockHeight: n * 10, slot: n * 200, provider: 'fake', metadataKey: 867, payload, observedAt: new Date(n * 1000).toISOString() };
       };
-      const good = { fetchNativeScript: async () => cbor.decode(Buffer.from(scriptCbor, 'hex')) };
-      await ingestProviderEvents([1, 2, 3].map(event), store, { nativeScriptResolver: good });
+      await ingestProviderEvents([1, 2, 3].map(event), store);
       const before = await statuses(store);
       expect(Object.values(before)).toEqual(['valid', 'valid', 'valid']);
-      await expect(
-        applyScopeChange(store, { retire: new Set([`${h(1)}-867`]) }, policy, { nativeScriptResolver: { fetchNativeScript: async () => null } })
-      ).rejects.toThrow(ScriptUnavailableError);
+      const proto = Object.getPrototypeOf(store);
+      const original = proto.upsertCertificate;
+      const spy = jest.spyOn(proto, 'upsertCertificate').mockImplementation(async function (this: unknown, record: any, serialised: any) {
+        if (record.txHash === h(3)) throw new Error('store down');
+        return original.call(this, record, serialised);
+      });
+      try {
+        await expect(applyScopeChange(store, { retire: new Set([`${h(1)}-867`]) }, policy)).rejects.toThrow('store down');
+      } finally {
+        spy.mockRestore();
+      }
       expect(await statuses(store)).toEqual(before); // the retirement is undone with the rest
-      await expect(
-        applyScopeChange(store, { retire: new Set([`${h(1)}-867`]) }, policy, { nativeScriptResolver: { fetchNativeScript: async () => { throw new Error('down'); } } })
-      ).rejects.toThrow('down');
-      expect(await statuses(store)).toEqual(before);
-      await applyScopeChange(store, { retire: new Set([`${h(1)}-867`]) }, policy, { nativeScriptResolver: good });
+      await applyScopeChange(store, { retire: new Set([`${h(1)}-867`]) }, policy);
       expect(await statuses(store)).toEqual({ [h(1)]: 'rolled_back', [h(2)]: 'valid', [h(3)]: 'valid' });
-    });
-
-    it('asks a native script resolver once per policy while it judges a scope again', async () => {
-      const key = nacl.sign.keyPair.fromSeed(new Uint8Array(32).fill(77));
-      const keyHex = Buffer.from(key.publicKey).toString('hex');
-      const keyHash = getHash(keyHex, 28);
-      const scriptCbor = cbor.encode([0, Buffer.from(keyHash, 'hex')]).toString('hex');
-      const policy = getHash(scriptCbor, 28);
-      const event = (n: number, height: number): ProviderEvent => {
-        const payload: any = { 1: { 1: [0, `0x${policy}`, []], 2: [], 3: [0], 4: n }, 2: [[`0x${keyHex}`, '']] };
-        const sig = nacl.sign.detached(hexToBytes(normalizeForSignature(payload[1], false)), key.secretKey);
-        payload[2][0][1] = `0x${Buffer.from(sig).toString('hex')}`;
-        return { txHash: h(n), blockHeight: height, slot: height * 20, provider: 'fake', metadataKey: 867, payload, observedAt: new Date(n * 1000).toISOString() };
-      };
-      const resolver = { fetchNativeScript: jest.fn(async () => cbor.decode(Buffer.from(scriptCbor, 'hex'))) };
-      await ingestProviderEvents([1, 2, 3, 4, 5].map((n) => event(n, n * 10)), store, { nativeScriptResolver: resolver });
-      expect((await store.getCertificates()).every((r) => r.status === 'valid')).toBe(true);
-      resolver.fetchNativeScript.mockClear();
-      const result = await applyScopeChange(store, { retire: new Set([`${h(1)}-867`]) }, policy, { nativeScriptResolver: resolver });
-      expect(result.rejudged).toBe(4);
-      expect(resolver.fetchNativeScript).toHaveBeenCalledTimes(1);
     });
   });
 }

@@ -1,6 +1,6 @@
 import { CertificateRecord } from '../models/certificate';
 import { ProviderEvent, TxPosition } from '../providers/provider';
-import { ingestProviderEvents, NativeScriptResolver, SCRIPT_UNAVAILABLE, UNSERIALISABLE_PAYLOAD } from './certificate-ingestion';
+import { ingestProviderEvents, UNSERIALISABLE_PAYLOAD } from './certificate-ingestion';
 import { InMemoryCertificateStore } from './certificate-service';
 import { PgCertificateStore } from './db';
 
@@ -19,7 +19,6 @@ export interface ScopeChange {
 }
 
 export interface ScopeChangeOptions {
-  nativeScriptResolver?: NativeScriptResolver;
   /** Asks the provider for a transaction's position, to learn the block index of rows that share a block. */
   lookup?: (txHash: string) => Promise<TxPosition>;
 }
@@ -60,30 +59,6 @@ function comparator(events: ProviderEvent[]): (a: ProviderEvent, b: ProviderEven
     (a.txHash < b.txHash ? -1 : a.txHash > b.txHash ? 1 : 0);
 }
 
-/** A native script could not be fetched while a scope was judged again; the whole change is undone. */
-export class ScriptUnavailableError extends Error {
-  constructor(public readonly scopeId: string, public readonly txHash: string) {
-    super(`the native script for scope ${scopeId} was unavailable while judging ${txHash} again`);
-    this.name = 'ScriptUnavailableError';
-  }
-}
-
-/** Answers a script lookup once per policy, so a scope with many registrations does not ask again for each. */
-function memoised(resolver: NativeScriptResolver | undefined): NativeScriptResolver | undefined {
-  if (!resolver) return undefined;
-  const answers = new Map<string, Promise<unknown | null>>();
-  return {
-    fetchNativeScript(policyId: string) {
-      let answer = answers.get(policyId);
-      if (!answer) {
-        answer = resolver.fetchNativeScript(policyId);
-        answers.set(policyId, answer);
-      }
-      return answer;
-    },
-  };
-}
-
 /**
  * Applies a change to one scope and judges again every registration whose verdict can depend on it.
  *
@@ -122,8 +97,6 @@ export async function applyScopeChange(
       }
     }
   }
-
-  const resolver = memoised(options.nativeScriptResolver);
 
   return (store as any).withTransaction(async (tx: Store) => {
     const rows = (await tx.getScopeCertificates(scopeId)).filter((r) => r.status !== 'rolled_back');
@@ -183,16 +156,7 @@ export async function applyScopeChange(
     // The ingestion code writes each row inside a savepoint, so a row the database refuses is rewritten as
     // invalid without aborting the transaction.
     if (redo.length) {
-      const results = await ingestProviderEvents(redo.map((i) => i.event), tx, { nativeScriptResolver: resolver });
-      // A script that cannot be fetched now says nothing about a registration that already had a verdict: undo the
-      // change rather than store a row that was valid as unparsed. A registration with no earlier verdict is stored
-      // as first ingestion would store it.
-      for (const [n, r] of results.entries()) {
-        const was = redo[n].existing;
-        if (r.record.status === 'unparsed' && r.record.validationErrors?.includes(SCRIPT_UNAVAILABLE) && was && was.status !== 'unparsed') {
-          throw new ScriptUnavailableError(scopeId, r.record.txHash);
-        }
-      }
+      await ingestProviderEvents(redo.map((i) => i.event), tx);
     }
     return { retired: retire.size, rejudged: redo.length };
   });

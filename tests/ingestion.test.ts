@@ -164,30 +164,14 @@ describe('ingestProviderEvents', () => {
         expect(record.validationErrors?.join(' ')).toMatch(/signing key not found/i);
     });
 
-    it('uses resolver to fetch native script when missing and validates key hash', async () => {
-        const store = new InMemoryCertificateStore();
-        const { event, pubKeyHash } = buildSignedNativeScriptEvent({ policyScripts: [] });
-        const resolver = {
-            fetchNativeScript: jest.fn(async () => cbor.decode(Buffer.from(cbor.encode([0, Buffer.from(pubKeyHash, 'hex')])))),
-        };
-
-        const results = await ingestProviderEvents([event], store, { nativeScriptResolver: resolver });
-        expect(results[0].ok).toBe(true);
-        const record = (await store.getCertificates())[0];
-        expect(record.status).toBe('valid');
-        expect(resolver.fetchNativeScript).toHaveBeenCalled();
-        expect(record.scopeId?.startsWith('0x')).toBe(false);
-    });
-
-    it('marks native_script certificate unparsed when policy cannot be fetched', async () => {
+    it('marks a native_script certificate invalid when the scope carries no script, without looking for one', async () => {
         const store = new InMemoryCertificateStore();
         const { event } = buildSignedNativeScriptEvent({ policyScripts: [] });
-        const resolver = { fetchNativeScript: jest.fn(async () => null) };
-        const results = await ingestProviderEvents([event], store, { nativeScriptResolver: resolver });
+        const results = await ingestProviderEvents([event], store);
         expect(results[0].ok).toBe(false);
         const record = (await store.getCertificates())[0];
-        expect(record.status).toBe('unparsed');
-        expect(record.validationErrors?.join(' ')).toMatch(/unavailable/i);
+        expect(record.status).toBe('invalid');
+        expect(record.validationErrors?.join(' ')).toMatch(/at least one chunk/i);
     });
 
     const buildSignedPoolEvent = (opts: { signer: nacl.SignKeyPair; poolId?: string; nonce?: number; txHash?: string }) => {
@@ -268,13 +252,12 @@ describe('ingestProviderEvents', () => {
     it('skips re-processing identical tx + scope to avoid nonce self-conflict', async () => {
         const store = new InMemoryCertificateStore();
         const { event } = buildSignedNativeScriptEvent();
-        const resolver = { fetchNativeScript: jest.fn(async () => null) };
-        await ingestProviderEvents([event], store, { nativeScriptResolver: resolver });
+        await ingestProviderEvents([event], store);
         const first = await store.getCertificates();
         expect(first[0].status).toBe('valid');
 
         // Re-ingest the exact same event; should not be invalidated.
-        const results = await ingestProviderEvents([event], store, { nativeScriptResolver: resolver });
+        const results = await ingestProviderEvents([event], store);
         expect(results[0].ok).toBe(true);
         const after = await store.getCertificates();
         expect(after[0].status).toBe('valid');

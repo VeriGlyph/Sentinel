@@ -47,6 +47,11 @@ export interface ValidationResult {
     errors: string[];
     data?: ParsedCip88;
     registrationRaw?: Record<string, unknown>;
+    /**
+     * The scope a rejected registration still names: set when only the shape of the scope (the element count, the script
+     * chunks) is wrong and its id is a well-formed 28-byte hex string, so the row can be found by scope.
+     */
+    partial?: { version: Cip88Version; scope: ParsedScope };
 }
 
 // Borrowed from cardano-signer
@@ -69,7 +74,8 @@ const hexString = (length?: number) =>
 
 const uriArray = z.array(z.string()).min(0);
 
-const scopeArray = z.array(z.any()).min(2).max(3);
+// The length of the array is judged in parseScope, so that each wrong shape gets its own message.
+const scopeArray = z.array(z.any()).min(1);
 
 const knownValidationMethods: Record<string, number> = {
     ed25519: 0,
@@ -141,33 +147,82 @@ const registrationSchema = z.object({
 
 type ParsedScopeResult =
     | { ok: true; scope: ParsedScope }
-    | { ok: false; errors: string[] };
+    | { ok: false; errors: string[]; partial?: ParsedScope };
+
+/** A native script chunk is one byte string of 1 to 64 bytes (CIP-88 CDDL, token-scope: `[+ bytes .size (1..64)]`). */
+const MAX_CHUNK_BYTES = 64;
+
+function checkChunk(chunk: unknown, index: number): string | undefined {
+    const where = `native script chunk ${index}`;
+    if (Buffer.isBuffer(chunk)) {
+        if (chunk.length === 0) return `${where} is empty; each chunk must be 1 to ${MAX_CHUNK_BYTES} bytes`;
+        if (chunk.length > MAX_CHUNK_BYTES) return `${where} is ${chunk.length} bytes; each chunk must be 1 to ${MAX_CHUNK_BYTES} bytes`;
+        return undefined;
+    }
+    if (typeof chunk !== 'string') return `${where} must be a byte string`;
+    const digits = normalizeHex(chunk);
+    if (!regExpHex.test(digits)) {
+        return digits.length === 0
+            ? `${where} is empty; each chunk must be 1 to ${MAX_CHUNK_BYTES} bytes`
+            : `${where} must be a byte string, not text`;
+    }
+    if (digits.length % 2 !== 0) return `${where} has an odd number of hex digits`;
+    if (digits.length / 2 > MAX_CHUNK_BYTES) return `${where} is ${digits.length / 2} bytes; each chunk must be 1 to ${MAX_CHUNK_BYTES} bytes`;
+    return undefined;
+}
 
 function parseScope(scope: z.infer<typeof scopeArray>): ParsedScopeResult {
     let [scopeId, target, maybeScripts] = scope;
     if (Buffer.isBuffer(target)) {
         target = target.toString('hex');
     }
-    if (Buffer.isBuffer(maybeScripts)) {
-        maybeScripts = maybeScripts.toString('hex');
-    }
+    const idOk = typeof target === 'string' && assertHexLength(target, 28);
     if (scopeId === 0) {
-        if (typeof target !== 'string' || !assertHexLength(target, 28)) {
+        // Only the shape is wrong from here on, so the scope the registration names is kept on the rejection.
+        const rejected = (error: string): ParsedScopeResult => ({
+            ok: false,
+            errors: [error],
+            partial: idOk ? {scopeType: 'native_script', policyId: `0x${normalizeHex(target as string)}`} : undefined,
+        });
+        if (scope.length !== 3) {
+            return rejected(`native script scope must have exactly three elements, found ${scope.length}`);
+        }
+        if (!idOk) {
             return {ok: false, errors: ['invalid policyId in scope']};
         }
-        const scripts = Array.isArray(maybeScripts)
-            ? maybeScripts.filter((s): s is string => typeof s === 'string' && isHex(s))
-            : [];
+        if (Buffer.isBuffer(maybeScripts) || (typeof maybeScripts === 'string' && isHex(maybeScripts))) {
+            return rejected('native script must be an array of byte-string chunks, not a single byte string');
+        }
+        if (!Array.isArray(maybeScripts)) {
+            return rejected('native script must be an array of byte-string chunks');
+        }
+        if (maybeScripts.length === 0) {
+            return rejected('native script must have at least one chunk');
+        }
+        const chunkErrors: string[] = [];
+        maybeScripts.forEach((chunk, i) => {
+            const error = checkChunk(chunk, i);
+            if (error) chunkErrors.push(error);
+        });
+        if (chunkErrors.length) return {ok: false, errors: chunkErrors, partial: {scopeType: 'native_script', policyId: `0x${normalizeHex(target as string)}`}};
+        const scripts = maybeScripts.map((c) => (Buffer.isBuffer(c) ? c.toString('hex') : (c as string)));
         return {
             ok: true,
-            scope: {scopeType: 'native_script', policyId: `0x${normalizeHex(target)}`, policyScripts: scripts}
+            scope: {scopeType: 'native_script', policyId: `0x${normalizeHex(target as string)}`, policyScripts: scripts}
         };
     }
     if (scopeId === 1) {
-        if (typeof target !== 'string' || !assertHexLength(target, 28)) {
+        if (scope.length !== 2) {
+            return {
+                ok: false,
+                errors: [`stake pool scope must have exactly two elements, found ${scope.length}`],
+                partial: idOk ? {scopeType: 'stake_pool', poolId: `0x${normalizeHex(target as string)}`} : undefined,
+            };
+        }
+        if (!idOk) {
             return {ok: false, errors: ['invalid poolId in scope']};
         }
-        return {ok: true, scope: {scopeType: 'stake_pool', poolId: `0x${normalizeHex(target)}`}};
+        return {ok: true, scope: {scopeType: 'stake_pool', poolId: `0x${normalizeHex(target as string)}`}};
     }
     return {ok: false, errors: [`unsupported scope id ${scopeId}`]};
 }
@@ -336,10 +391,15 @@ export function validateCip88(metadata: unknown): ValidationResult {
         return {ok: false, errors: [`unsupported version ${versionRaw}`]};
     }
 
+    // A version 1 registration has no stake pool scope, whatever the length of the scope array.
+    if (version === 1 && registration['1']['1'][0] === 1) {
+        return {ok: false, errors: ['version 1 only supports native_script scope']};
+    }
+
     const scopeResult = parseScope(registration['1']['1']);
     if (!scopeResult.ok) {
         errors.push(...scopeResult.errors);
-        return {ok: false, errors};
+        return {ok: false, errors, partial: scopeResult.partial ? {version: version as Cip88Version, scope: scopeResult.partial} : undefined};
     }
 
     if (version === 1 && scopeResult.scope.scopeType !== 'native_script') {

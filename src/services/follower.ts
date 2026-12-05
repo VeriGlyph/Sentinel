@@ -1,7 +1,7 @@
 import { CertificateRecord } from '../models/certificate';
 import { EmptyListingError, FailoverProvider, LabelItem, ProviderCheckpoint, ProviderClient, ProviderEvent, TxNotFoundError, TxPosition } from '../providers/provider';
-import { ingestProviderEvents, NativeScriptResolver, scopeIdOfEvent } from './certificate-ingestion';
-import { applyScopeChange, ScopeChange, ScriptUnavailableError } from './rejudge';
+import { ingestProviderEvents, scopeIdOfEvent } from './certificate-ingestion';
+import { applyScopeChange, ScopeChange } from './rejudge';
 import { InMemoryCertificateStore } from './certificate-service';
 import { PgCertificateStore } from './db';
 
@@ -20,7 +20,6 @@ export interface FollowerOptions {
   startHeight?: number;
   /** How many items the tip probe asks for. Larger gaps are read with further pages of the same size. */
   tipCount?: number;
-  nativeScriptResolver?: NativeScriptResolver;
   /** Pages the tip walk may read in one step before it hands over to the backfill. Default 20. */
   maxTipPages?: number;
   /** How often the whole label is re-listed oldest first to find registrations the tip walk missed. Default one hour; 0 disables. */
@@ -242,13 +241,12 @@ export class Follower {
 
   private async ingest(events: ProviderEvent[]) {
     if (!events.length) return;
-    const options = { nativeScriptResolver: this.options.nativeScriptResolver };
     try {
       // A transaction that was rolled back and is on chain again is not new: the registrations after it were
       // judged without it, so its scope is judged again from its position on.
       const back = await this.store.getRolledBackTxHashes(events.map((e) => e.txHash));
       const plain = events.filter((e) => !back.has(e.txHash));
-      await ingestProviderEvents(plain, this.store, options);
+      await ingestProviderEvents(plain, this.store);
       const byScope = new Map<string, ProviderEvent[]>();
       const scopeless: ProviderEvent[] = [];
       for (const e of events.filter((e) => back.has(e.txHash))) {
@@ -256,15 +254,10 @@ export class Follower {
         if (!scopeId) scopeless.push(e);
         else byScope.set(scopeId, [...(byScope.get(scopeId) ?? []), e]);
       }
-      await ingestProviderEvents(scopeless, this.store, options);
+      await ingestProviderEvents(scopeless, this.store);
       for (const [scopeId, additions] of byScope) {
-        try {
-          await applyScopeChange(this.store, { additions }, scopeId, { ...options, lookup: (h) => this.provider.fetchTx(h) });
-          this.options.log?.('re-included registrations judged again', { scopeId, count: additions.length });
-        } catch (err) {
-          if (!(err instanceof ScriptUnavailableError)) throw err;
-          (this.options.warn ?? this.options.log)?.('a native script could not be fetched; the re-included registrations stay out of service for now', { scopeId });
-        }
+        await applyScopeChange(this.store, { additions }, scopeId, { lookup: (h) => this.provider.fetchTx(h) });
+        this.options.log?.('re-included registrations judged again', { scopeId, count: additions.length });
       }
     } finally {
       // Stored, or the step failed and the next one starts from a fresh listing.
@@ -645,7 +638,6 @@ export class Follower {
     for (const id of [...this.pendingRetirements.keys()]) if (!ready.has(id) && !waiting.has(id)) this.pendingRetirements.delete(id);
 
     const retired: string[] = [];
-    let memberFailure: unknown;
     let rejudged = 0;
     if (scopeless.retire.length) {
       await this.store.markRolledBack(scopeless.retire);
@@ -656,16 +648,14 @@ export class Follower {
     for (const [scopeId, c] of changes) {
       try {
         const result = await applyScopeChange(this.store, c, scopeId, {
-          nativeScriptResolver: this.options.nativeScriptResolver,
           lookup: (h) => this.provider.fetchTx(h),
         });
         retired.push(...(c.retire ?? []));
         for (const id of c.retire ?? []) this.pendingRetirements.delete(id);
         rejudged += result.rejudged;
       } catch (err) {
-        // A script lookup that failed on the member counts against it, and the check is repeated on the next member
-        // once the other scopes are done; a store error does not.
-        if (this.failover?.noteFailure(err)) memberFailure ??= err;
+        // `applyScopeChange` answers its own position lookups and swallows their failures, so what reaches here is a
+        // store error: it says nothing about the provider, and the scope is tried again at the next run.
         warn?.('could not apply a rollback change to a scope; it stays as it was until the next run', {
           scopeId,
           error: err instanceof Error ? err.message : String(err),
@@ -676,7 +666,6 @@ export class Follower {
     if (changes.size || scopeless.moves.length) {
       this.options.log?.('rollback check applied', { retired: retired.length, rejudged, moved: scopeless.moves.length });
     }
-    if (memberFailure !== undefined) throw memberFailure;
   }
 
   /** Rows without a block index, from where the last run stopped, leaving out those that recently could not be placed. */

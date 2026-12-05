@@ -113,7 +113,7 @@
    "live_errors": null,
    "pinned_status": "invalid",
    "pinned_errors": [
-    "witness missing public key or signature"
+    "native script scope must have exactly three elements, found 2"
    ]
   },
   {
@@ -196,7 +196,7 @@
    "live_errors": null,
    "pinned_status": "invalid",
    "pinned_errors": [
-    "witness missing public key or signature"
+    "native script scope must have exactly three elements, found 2"
    ]
   },
   {
@@ -279,7 +279,7 @@
    "live_errors": null,
    "pinned_status": "invalid",
    "pinned_errors": [
-    "signature verification failed for 0x4b41baea9d83d85bbb459ace2a6ca5eca5a5a4c63b3c3a011005170982854656"
+    "native script scope must have exactly three elements, found 2"
    ]
   },
   {
@@ -360,9 +360,9 @@
    "value_in_tx_cbor": true,
    "live_status": null,
    "live_errors": null,
-   "pinned_status": "unparsed",
+   "pinned_status": "invalid",
    "pinned_errors": [
-    "native script body unavailable for policy verification"
+    "native script scope must have exactly three elements, found 2"
    ]
   },
   {
@@ -442,9 +442,9 @@
    "value_in_tx_cbor": true,
    "live_status": null,
    "live_errors": null,
-   "pinned_status": "unparsed",
+   "pinned_status": "invalid",
    "pinned_errors": [
-    "native script body unavailable for policy verification"
+    "native script scope must have exactly three elements, found 2"
    ]
   },
   {

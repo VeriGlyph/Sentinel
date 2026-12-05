@@ -16,9 +16,10 @@ const h = (i: number) => i.toString(16).padStart(64, '0');
 const kp = nacl.sign.keyPair.fromSeed(new Uint8Array(32).fill(66));
 const keyHex = Buffer.from(kp.publicKey).toString('hex');
 const keyHash = getHash(keyHex, 28);
-const policy = getHash('00' + cbor.encode([0, Buffer.from(keyHash, 'hex')]).toString('hex'), 28);
+const scriptCbor = cbor.encode([0, Buffer.from(keyHash, 'hex')]).toString('hex');
+const policy = getHash('00' + scriptCbor, 28);
 function policyPayload(nonce: number) {
-  const x: any = { 1: { 1: [0, `0x${policy}`, []], 2: [], 3: [0], 4: nonce }, 2: [[`0x${keyHex}`, '']] };
+  const x: any = { 1: { 1: [0, `0x${policy}`, [`0x${scriptCbor}`]], 2: [], 3: [0], 4: nonce }, 2: [[`0x${keyHex}`, '']] };
   x[2][0][1] = `0x${Buffer.from(nacl.sign.detached(hexToBytes(normalizeForSignature(x[1], false)), kp.secretKey)).toString('hex')}`;
   return x;
 }
@@ -26,8 +27,8 @@ function policyPayload(nonce: number) {
 interface Scenario {
   intervalMs: number;
   confirmMs: number;
-  /** The script stops being served after the registration is rolled back, so the scope cannot be judged again. */
-  scriptGone: boolean;
+  /** The store refuses the transaction that applies the change after the registration is rolled back, so the scope cannot be judged again. */
+  applyFails: boolean;
   /** 1-based numbers of the /tip requests, counted from the rollback, that fail. */
   failTips?: number[];
 }
@@ -54,7 +55,6 @@ async function run(s: Scenario) {
   let clock = 1_700_000_000_000;
   const warns: string[] = [];
   const f = new Follower(provider, store, {
-    nativeScriptResolver: provider,
     now: () => clock,
     reconcileIntervalMs: 0,
     rollbackCheckIntervalMs: s.intervalMs,
@@ -67,7 +67,11 @@ async function run(s: Scenario) {
     clock += 60_000;
   }
   k.chain.splice(k.chain.findIndex((c) => c.hash === h(1)), 1);
-  if (s.scriptGone) delete scripts[policy];
+  if (s.applyFails) {
+    store.withTransaction = async () => {
+      throw new Error('store unavailable');
+    };
+  }
   clock += 3_600_000;
   counting = true;
   const tips = () => k.requests.filter((r) => r === 'GET /tip').length;
@@ -86,17 +90,17 @@ async function run(s: Scenario) {
 
 describe('rollback check cadence with a single provider', () => {
   it('re-checks every confirmation delay while a retirement cannot be applied', async () => {
-    const r = await run({ intervalMs: 3_600_000, confirmMs: 900_000, scriptGone: true });
+    const r = await run({ intervalMs: 3_600_000, confirmMs: 900_000, applyFails: true });
     expect(r).toEqual({ perHour: [4, 4, 4], applyFailures: 11, statuses: ['1:valid', '2:valid', '3:valid', '9:invalid'] });
   });
 
   it('re-checks every confirmation delay after a confirmation check that failed', async () => {
-    const r = await run({ intervalMs: 3_600_000, confirmMs: 900_000, scriptGone: false, failTips: [2] });
+    const r = await run({ intervalMs: 3_600_000, confirmMs: 900_000, applyFails: false, failTips: [2] });
     expect(r).toEqual({ perHour: [2, 1, 1], applyFailures: 0, statuses: ['1:rolled_back', '2:valid', '3:valid', '9:invalid'] });
   });
 
   it('follows the confirmation delay when the interval is shorter than it', async () => {
-    const r = await run({ intervalMs: 600_000, confirmMs: 1_800_000, scriptGone: false });
+    const r = await run({ intervalMs: 600_000, confirmMs: 1_800_000, applyFails: false });
     expect(r).toEqual({ perHour: [6, 6, 6], applyFailures: 0, statuses: ['1:rolled_back', '2:valid', '3:valid', '9:invalid'] });
   });
 });

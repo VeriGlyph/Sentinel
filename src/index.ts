@@ -79,7 +79,6 @@ async function main() {
         store,
         {
           startHeight,
-          nativeScriptResolver: provider,
           reconcileIntervalMs,
           rollbackCheckIntervalMs: parseCount('ROLLBACK_CHECK_INTERVAL_MS', process.env.ROLLBACK_CHECK_INTERVAL_MS, 3_600_000, (m) => logger.warn(m)),
           rollbackConfirmMs: parseConfirmMs(process.env.ROLLBACK_CONFIRM_MS, (m) => logger.warn(m)),

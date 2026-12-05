@@ -122,7 +122,7 @@ export class FallbackProvider implements FailoverProvider {
   }
 
   /**
-   * An error counts against the member, so the run is repeated on the next member and its script endpoint is asked.
+   * Nothing in validation calls this any more; it stays so a script can still be read from any member. An error counts against the member, so the run is repeated on the next member.
    * A null answer (no such script) is an answer and does not.
    */
   async fetchNativeScript(policyId: string): Promise<unknown | null> {
@@ -326,7 +326,7 @@ export class FallbackProvider implements FailoverProvider {
   }
 
   async crossCheck(txHash: string, deepEnough: (tip: TipInfo) => boolean, proofs: TxPosition[] = []): Promise<CrossCheck> {
-    // A member that failed earlier in this same run (on its script endpoint, say) still answered the lookups of this
+    // A member that failed earlier in this same run (on a listing request, say) still answered the lookups of this
     // check, each paired with its own tip and proof from this call, so it is asked again like one that is not cooling.
     const others = this.members.filter((m) => m !== this.current && (!this.cooling(m) || this.runInfo?.tried.has(m.name)) && !this.banned.has(m.name));
     let corroborated = false;

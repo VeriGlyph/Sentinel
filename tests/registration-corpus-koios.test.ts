@@ -16,20 +16,26 @@ const load = (network: string): CorpusFile =>
 describe.each(['mainnet', 'preprod'])('registration corpus through Koios: %s', (network) => {
   const corpus = load(network);
   const realFetch = global.fetch;
+  let requests: string[];
   let records: Awaited<ReturnType<InMemoryCertificateStore['getCertificates']>>;
 
   beforeAll(async () => {
-    const k = fakeKoios(corpus.scripts as Record<string, unknown>);
+    const k = fakeKoios();
     for (const t of corpus.txs) k.add({ hash: t.hash, height: t.block_height, slot: t.slot, index: t.block_index, json: t.metadatum_json ?? null });
     global.fetch = k.stub;
     const store = new InMemoryCertificateStore();
     const provider = new KoiosProvider({ network: 'preprod', metadataKey: 867, pageSize: 50, rateLimitPerSecond: 1000 });
-    const follower = new Follower(provider, store, { nativeScriptResolver: provider, reconcileIntervalMs: 0 });
+    const follower = new Follower(provider, store, { reconcileIntervalMs: 0 });
     for (let guard = 0; guard < 100; guard++) if ((await follower.step()).atTip) break;
     records = await store.getCertificates();
+    requests = [...k.requests];
   }, 120000);
   afterAll(() => {
     global.fetch = realFetch;
+  });
+
+  it('never asks for a script', () => {
+    expect(requests.filter((r) => /script/.test(r))).toEqual([]);
   });
 
   it('stores every transaction once', () => {

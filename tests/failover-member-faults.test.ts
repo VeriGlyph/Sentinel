@@ -153,30 +153,6 @@ describe('failover member faults', () => {
       expect((await rows(r.store))['02']).toBe('valid:koios');
     });
 
-    it('a member that fails only on the script endpoint is cooled down, and the rollback change is applied on the next member', async () => {
-      const chain = [1, 2, 3].map((i) => ({ hash: h(i), height: 1000 + i * 20, slot: (1000 + i * 20) * 20, index: 0, payload: policyPayload(i) }));
-      const r = rig(chain, { ...rb, nativeScriptResolver: undefined });
-      (r.f as any).options.nativeScriptResolver = r.fb;
-      await r.f.step();
-      await r.f.step();
-      expect(Object.values(await rows(r.store)).every((v) => v.startsWith('valid'))).toBe(true);
-      r.a.scriptFails = Array.from({ length: 1000 }, (_, i) => i + 1);
-      r.a.chain = chain.filter((t) => t.hash !== h(1));
-      r.b.chain = r.a.chain;
-      const cycle = async () => {
-        clock += 3_600_000;
-        await r.f.step();
-        clock += 16 * 60_000;
-        await r.f.step();
-      };
-      for (let i = 0; i < 2; i++) await cycle();
-      // The member is cooled down and the check is repeated on the next member, which still counts the cooled one's
-      // not-found of the same check: the row is retired, judged again with the script that member can fetch.
-      expect(warns.some((w) => w.msg.startsWith('provider member failed') && w.info?.member === 'koios')).toBe(true);
-      expect(warns.some((w) => w.msg === 'provider member changed' && w.info?.to === 'demeter')).toBe(true);
-      expect((await rows(r.store))['01'].startsWith('rolled_back')).toBe(true);
-    });
-
     it('a rollback attempt that fails over does not advance the check counters', async () => {
       const r = rig(three());
       await r.f.step();
