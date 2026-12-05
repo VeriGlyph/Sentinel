@@ -23,7 +23,7 @@ Traefik terminates TLS on port 443 with a Cloudflare Origin CA certificate, read
 
 Files on the server:
 
-- `/opt/sentinel/.env`: runtime settings, mode 600, owned by `deploy`. It carries `DOMAIN`, `BLOCKFROST_*` and any overrides listed in `deploy/compose.yml`.
+- `/opt/sentinel/.env`: runtime settings, mode 600, owned by `deploy`. It carries `DOMAIN`, `BLOCKFROST_*` and any overrides listed in `deploy/compose.yml`. Compose passes through `PROVIDER` (one provider, `blockfrost` or `koios`; leave it unset for Blockfrost), `PROVIDERS` (an ordered list such as `koios,demeter,blockfrost`; set it instead of `PROVIDER`), `PROVIDER_MAX_LAG_SECONDS`, `PROVIDER_HEALTH_INTERVAL_MS`, `PROVIDER_COOLDOWN_MS`, `KOIOS_*` and `DEMETER_*`. `PROVIDER` and `PROVIDERS` must not both be non-empty.
 - `/opt/sentinel/repo`: the checkout that holds `deploy/compose.yml`.
 - `/opt/sentinel/tls`: the origin key (mode 600), the CSR and the certificate.
 - `/opt/sentinel/backups`, `/opt/sentinel/deployed-sha`, `/opt/sentinel/deploy.log`.

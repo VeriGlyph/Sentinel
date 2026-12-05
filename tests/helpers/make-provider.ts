@@ -1,8 +1,15 @@
-import { BlockfrostProvider } from '../../src/providers/blockfrost';
-import { KoiosProvider } from '../../src/providers/koios';
+import { loadConfig } from '../../src/config';
+import { buildProvider } from '../../src/providers/build';
 
-/** The provider a deployment with only `PROVIDER=<name>` builds. */
-export function makeProvider(name: 'blockfrost' | 'koios', opts: { pageSize?: number }) {
-  if (name === 'koios') return new KoiosProvider({ network: 'preprod', metadataKey: 867, rateLimitPerSecond: 1000, pageSize: opts.pageSize });
-  return new BlockfrostProvider({ projectId: 'preprodkey', network: 'preprod', metadataKey: 867, rateLimitPerSecond: 1000, pageSize: opts.pageSize });
+/** The provider a deployment with only `PROVIDER=<name>` (or `PROVIDERS=<name>`) builds, through the same code as startup. */
+export function makeProvider(name: 'blockfrost' | 'koios', opts: { pageSize?: number }, via: 'PROVIDER' | 'PROVIDERS' = 'PROVIDER') {
+  const env: NodeJS.ProcessEnv = {
+    [via]: name,
+    BLOCKFROST_PROJECT_ID: 'preprodkey',
+    BLOCKFROST_NETWORK: 'preprod',
+    BLOCKFROST_RATE_LIMIT: '1000',
+    KOIOS_RATE_LIMIT: '1000',
+    ...(opts.pageSize ? { BLOCKFROST_PAGE_SIZE: String(opts.pageSize), KOIOS_PAGE_SIZE: String(opts.pageSize) } : {}),
+  };
+  return buildProvider(loadConfig(env))!.provider;
 }

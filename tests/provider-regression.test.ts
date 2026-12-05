@@ -56,7 +56,7 @@ async function scenario(provider: ProviderClient, txs: Tx[], mutate: { add: (t: 
   return (await store.getCertificates()).map((r) => `${r.txHash.slice(-1)}:${r.status}`).sort();
 }
 
-describe('request sequences with a single provider', () => {
+describe.each(['PROVIDER', 'PROVIDERS'] as const)('request sequences with a single provider set by %s', (via) => {
   it('blockfrost', async () => {
     const txs = chain();
     const requests: string[] = [];
@@ -81,7 +81,7 @@ describe('request sequences with a single provider', () => {
       }
       throw new Error(`unexpected request ${url}`);
     }) as typeof fetch;
-    const provider = makeProvider('blockfrost', { pageSize: 2 });
+    const provider = makeProvider('blockfrost', { pageSize: 2 }, via);
     const statuses = await scenario(
       provider,
       txs,
@@ -97,7 +97,7 @@ describe('request sequences with a single provider', () => {
     global.fetch = k.stub;
     const txs = chain();
     txs.forEach((t) => k.add(t));
-    const provider = makeProvider('koios', { pageSize: 2 });
+    const provider = makeProvider('koios', { pageSize: 2 }, via);
     const statuses = await scenario(
       provider,
       txs,

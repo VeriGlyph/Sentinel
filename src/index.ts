@@ -2,9 +2,8 @@ import cors from 'cors';
 import express from 'express';
 import pino from 'pino';
 import { loadConfig, parseConfirmMs, parseCount } from './config';
-import { BlockfrostProvider } from './providers/blockfrost';
-import { KoiosProvider } from './providers/koios';
-import { ProviderCheckpoint, ProviderClient } from './providers/provider';
+import { buildProvider, ChainProvider, DEMETER_DEFAULT_RATE_LIMIT } from './providers/build';
+import { ProviderCheckpoint } from './providers/provider';
 import { certificatesRouter } from './routes/certificates';
 import { InMemoryCertificateStore } from './services/certificate-service';
 import { PgCertificateStore } from './services/db';
@@ -23,44 +22,27 @@ async function main() {
   const store = useDb ? new PgCertificateStore() : new InMemoryCertificateStore();
   const config = loadConfig();
 
-  let provider: (ProviderClient & { fetchNativeScript(policyId: string): Promise<unknown | null> }) | undefined;
+  let provider: ChainProvider | undefined;
   let startHeight: number | undefined;
+  let checkpointKey = '';
   let checkpoint: ProviderCheckpoint = { cursor: 1 };
 
-  if (config.provider === 'koios') {
-    if (config.koios) {
-      provider = new KoiosProvider({
-        network: config.koios.network,
-        metadataKey: 867,
-        apiKey: config.koios.apiKey,
-        baseUrl: config.koios.baseUrl,
-        rateLimitPerSecond: config.koios.rateLimitPerSecond,
-        pageSize: config.koios.pageSize,
-        warn: (message) => logger.warn(message),
-      });
-      startHeight = config.koios.startHeight;
-      logger.info(
-        { provider: provider.name, startHeight, rateLimit: config.koios.rateLimitPerSecond, keyed: !!config.koios.apiKey },
-        'koios provider configured'
-      );
+  const built = buildProvider(config, (message, info) => logger.warn(info ?? {}, message), (message, info) => logger.error(info ?? {}, message));
+  if (built) {
+    provider = built.provider;
+    startHeight = built.startHeight;
+    checkpointKey = built.checkpointKey;
+    if (config.providers && built.members.length > 1) {
+      logger.info({ members: built.members, startHeight, ...config.failover }, 'provider failover configured');
+    } else if (built.members[0] === 'koios') {
+      logger.info({ provider: provider.name, startHeight, rateLimit: config.koios?.rateLimitPerSecond, keyed: !!config.koios?.apiKey }, 'koios provider configured');
+    } else if (built.members[0] === 'demeter') {
+      logger.info({ provider: provider.name, startHeight, rateLimit: config.demeter?.rateLimitPerSecond ?? DEMETER_DEFAULT_RATE_LIMIT }, 'demeter provider configured');
     } else {
-      logger.warn('Koios provider not configured; set KOIOS_NETWORK (or BLOCKFROST_NETWORK) to enable');
+      logger.info({ provider: provider.name, startHeight, rateLimit: config.blockfrost?.rateLimitPerSecond }, 'blockfrost provider configured');
     }
-  } else if (config.blockfrost) {
-    provider = new BlockfrostProvider({
-      projectId: config.blockfrost.projectId,
-      network: config.blockfrost.network,
-      baseUrl: config.blockfrost.baseUrl,
-      metadataKey: 867,
-      rateLimitPerSecond: config.blockfrost.rateLimitPerSecond,
-      pageSize: config.blockfrost.pageSize,
-      warn: (message) => logger.warn(message),
-    });
-    startHeight = config.blockfrost.startHeight;
-    logger.info(
-      { provider: provider.name, startHeight: config.blockfrost.startHeight, rateLimit: config.blockfrost.rateLimitPerSecond },
-      'blockfrost provider configured'
-    );
+  } else if (config.provider === 'koios') {
+    logger.warn('Koios provider not configured; set KOIOS_NETWORK (or BLOCKFROST_NETWORK) to enable');
   } else {
     logger.warn('Blockfrost provider not configured; set BLOCKFROST_PROJECT_ID and BLOCKFROST_NETWORK to enable');
   }
@@ -82,7 +64,7 @@ async function main() {
 
   const loadCheckpoint = async () => {
     if (useDb && provider) {
-      const dbCheckpoint = await (store as PgCertificateStore).getCheckpoint(provider.name);
+      const dbCheckpoint = await (store as PgCertificateStore).getCheckpoint(checkpointKey);
       if (dbCheckpoint) {
         checkpoint = { cursor: dbCheckpoint.cursor, lastTxHash: dbCheckpoint.lastTxHash };
       }
@@ -105,7 +87,7 @@ async function main() {
           maxPositionLookups: parseCount('ROLLBACK_MAX_LOOKUPS', process.env.ROLLBACK_MAX_LOOKUPS, 200, (m) => logger.warn(m)),
           maxRollbackCandidates: parseCount('ROLLBACK_MAX_CANDIDATES', process.env.ROLLBACK_MAX_CANDIDATES, 10, (m) => logger.warn(m)),
           saveCheckpoint: async (cp) => {
-            if (useDb) await (store as PgCertificateStore).setCheckpoint(provider!.name, cp.cursor!, cp.lastTxHash);
+            if (useDb) await (store as PgCertificateStore).setCheckpoint(checkpointKey, cp.cursor!, cp.lastTxHash);
           },
           log: (msg, info) => logger.info(info, msg),
           warn: (msg, info) => logger.warn(info, msg),
