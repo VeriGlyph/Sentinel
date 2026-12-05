@@ -54,7 +54,7 @@ const extractKeyHashes = (script: unknown): string[] => {
     if (typeof node === 'object') {
       const obj = node as Record<string, unknown>;
       if (obj.keyHash && typeof obj.keyHash === 'string') hashes.push(normalizeHex(obj.keyHash));
-      if (Array.isArray(obj.scripts)) obj.scripts.forEach(visit);
+      // `scripts` is among the values, so it is visited here once; visiting it separately doubled the work at every level.
       Object.values(obj).forEach(visit);
     }
   };

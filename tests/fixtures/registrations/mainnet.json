@@ -8,7 +8,14 @@
   "tx_cbor": "Koios tx_cbor",
   "live_status": "Sentinel public API /certificates"
  },
- "divergences": [],
+ "divergences": [
+  {
+   "tx": "fbc1371698a0d5ee6468c5bfdbafa20d6de908ebce6ae81f43877961e6ebd5cd",
+   "live": "unparsed",
+   "pinned": "valid",
+   "reason": "The live service read the script of a Blockfrost answer from the wrong field (script instead of json) and reported the policy script unavailable; read correctly, the script holds the witness key, as Koios serves it."
+  }
+ ],
  "scripts": {
   "08a12fdce1c39b4a5d3a05a907a682952b9174c5982dc2b703834d0f": {
    "type": "sig",
@@ -9797,10 +9804,8 @@
    "live_errors": [
     "native script body unavailable for policy verification"
    ],
-   "pinned_status": "unparsed",
-   "pinned_errors": [
-    "native script body unavailable for policy verification"
-   ]
+   "pinned_status": "valid",
+   "pinned_errors": null
   },
   {
    "hash": "d22e438f58013918d7fbb1af9b6a05a95cd575f8af5c28471543dca7602dceac",
