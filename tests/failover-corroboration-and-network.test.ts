@@ -65,40 +65,7 @@ describe('failover corroboration and network checks', () => {
     });
   });
 
-  describe('a member that fails only on its script endpoint', () => {
-    function rig(members: number) {
-      const c = [1, 2, 3].map((i) => policyTx(i, 1000 + i * 20));
-      const ms = ['koios', 'demeter', 'blockfrost'].slice(0, members).map((n) => new Member(n, c, 10, () => clock));
-      const store = new InMemoryCertificateStore();
-      const fb = new FallbackProvider(ms, { now: () => clock, warn });
-      const f = new Follower(fb, store, { nativeScriptResolver: fb, now: () => clock, warn, reconcileIntervalMs: 0, ...hourly });
-      const roll = async () => {
-        await f.step();
-        await f.step();
-        ms[0].scriptFails = Array.from({ length: 10000 }, (_, i) => i + 1);
-        const rolled = c.filter((t) => t.hash !== h(1));
-        for (const m of ms) m.chain = rolled;
-      };
-      return { ms, store, f, roll };
-    }
-
-    it('with two members both reporting not found, retires after the normal two confirmations, judged again on the member that has the script', async () => {
-      const r = rig(2);
-      await r.roll();
-      await checkCycle(r.f);
-      expect((await rows(r.store))['01']).toBe('rolled_back:koios');
-      expect(r.ms[1].scriptCalls).toBeGreaterThan(0);
-      // The other scopes' rows are untouched.
-      expect((await rows(r.store))['02']).toBe('valid:koios');
-    });
-
-    it('with three members does the same', async () => {
-      const r = rig(3);
-      await r.roll();
-      await checkCycle(r.f);
-      expect((await rows(r.store))['01']).toBe('rolled_back:koios');
-    });
-
+  describe('a candidate that cannot be corroborated', () => {
     it('keeps a waiting candidate pending: a check that cannot corroborate does not restart the two confirmations', async () => {
       const c = [1, 2, 3].map((i) => poolTx(i, 1000 + i * 20));
       const a = new Member('koios', c, 10, () => clock);

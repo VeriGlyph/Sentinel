@@ -11,16 +11,10 @@ export interface IngestionResult {
   ok: boolean;
 }
 
-export interface NativeScriptResolver {
-  fetchNativeScript(policyId: string): Promise<unknown | null>;
-}
-
 function determineCertificateType(version: number, scopeType: string): string {
   if (version === 2 && scopeType === 'stake_pool') return 'cip-151';
   return 'cip-88';
 }
-
-const normalizePolicyId = (policyId?: string) => (policyId ? normalizeHex(policyId) : undefined);
 
 const tryDecodeCbor = (hex: string): unknown => {
   try {
@@ -62,7 +56,7 @@ const extractKeyHashes = (script: unknown): string[] => {
   return hashes;
 };
 
-const containsAnyKeyHash = (scripts: unknown[], targetHashes: string[]): boolean => {
+export const containsAnyKeyHash = (scripts: unknown[], targetHashes: string[]): boolean => {
   const targets = targetHashes.map(normalizeHex);
   for (const script of scripts) {
     const hashes = extractKeyHashes(script);
@@ -84,9 +78,6 @@ function guarded<T>(fn: () => T): Guarded<T> {
     return { ok: false, message: err instanceof Error ? err.message : String(err) };
   }
 }
-
-/** The validation error of a native script registration whose script could not be fetched. */
-export const SCRIPT_UNAVAILABLE = 'native script body unavailable for policy verification';
 
 export const NO_JSON_RENDERING = 'metadata has no JSON rendering (the provider returned null)';
 
@@ -196,8 +187,7 @@ interface Evaluation {
 /** Everything that depends on the input. Store and provider calls go through `external`, nothing else may escape. */
 async function evaluate(
   event: ProviderEvent,
-  store: InMemoryCertificateStore | PgCertificateStore,
-  options?: { nativeScriptResolver?: NativeScriptResolver }
+  store: InMemoryCertificateStore | PgCertificateStore
 ): Promise<Evaluation> {
   const metadata = normalizeMetadata(event);
   const validated: Guarded<ReturnType<typeof validateCip88>> = event.metadataUnavailable
@@ -282,45 +272,31 @@ async function evaluate(
       const verifiedBy = signatureVerifiedBy;
       const prepared = guarded(() => ({
         witnessKeyHashes: verifiedBy.map((pk) => getHash(normalizeHex(pk), 28)),
-        policyId: normalizePolicyId(data.scope.policyId),
         policyScripts: (data.scope.policyScripts ?? []) as unknown[],
       }));
       if (!prepared.ok) {
         status = 'invalid';
         ingestionErrors.push(failureMessage(prepared.message));
       } else {
-        const { witnessKeyHashes, policyId } = prepared.value;
-        let policyScripts = prepared.value.policyScripts;
-
-        if (!policyScripts.length && policyId && options?.nativeScriptResolver) {
-          const resolver = options.nativeScriptResolver;
-          const fetched = await external(() => resolver.fetchNativeScript(policyId));
-          if (fetched) policyScripts = [fetched];
-        }
-
-        if (!policyScripts.length) {
-          status = 'unparsed';
-          ingestionErrors.push(SCRIPT_UNAVAILABLE);
-        } else {
-          const found = guarded(() => containsAnyKeyHash(policyScripts, witnessKeyHashes));
-          if (!found.ok) {
-            status = 'invalid';
-            ingestionErrors.push(failureMessage(found.message));
-          } else if (!found.value) {
-            status = 'invalid';
-            ingestionErrors.push('signing key not found in native script policy');
-          }
+        const { witnessKeyHashes, policyScripts } = prepared.value;
+        const found = guarded(() => containsAnyKeyHash(policyScripts, witnessKeyHashes));
+        if (!found.ok) {
+          status = 'invalid';
+          ingestionErrors.push(failureMessage(found.message));
+        } else if (!found.value) {
+          status = 'invalid';
+          ingestionErrors.push('signing key not found in native script policy');
         }
       }
     }
   }
 
-  const scopeType = validation.data?.scope.scopeType === 'stake_pool' ? 'pool' : 'policy';
-  const scopeIdHex = validation.data?.scope.policyId ?? validation.data?.scope.poolId;
+  // A registration rejected only for the shape of its scope still names a scope, and its row keeps it.
+  const named = validation.data ? { version: validation.data.version, scope: validation.data.scope } : validation.partial;
+  const scopeType = named?.scope.scopeType === 'stake_pool' ? 'pool' : 'policy';
+  const scopeIdHex = named?.scope.policyId ?? named?.scope.poolId;
   const scopeId = scopeIdHex ? normalizeHex(scopeIdHex) : undefined;
-  const certificateType = validation.data
-    ? determineCertificateType(validation.data.version, validation.data.scope.scopeType)
-    : 'unknown';
+  const certificateType = named ? determineCertificateType(named.version, named.scope.scopeType) : 'unknown';
 
   const record: CertificateRecord = {
     id: `${event.txHash}-${event.metadataKey ?? 'unknown'}`,
@@ -354,22 +330,22 @@ async function evaluate(
 /** The scope (policy or pool id, lower case hex) an event registers for, or undefined when its payload does not parse to one. */
 export function scopeIdOfEvent(event: ProviderEvent): string | undefined {
   const validated = guarded(() => validateCip88(normalizeMetadata(event)));
-  if (!validated.ok || !validated.value.ok || !validated.value.data) return undefined;
-  const id = validated.value.data.scope.policyId ?? validated.value.data.scope.poolId;
+  if (!validated.ok) return undefined;
+  const named = validated.value.data?.scope ?? validated.value.partial?.scope;
+  const id = named?.policyId ?? named?.poolId;
   return id ? normalizeHex(id) : undefined;
 }
 
 export async function ingestProviderEvents(
   events: ProviderEvent[],
-  store: InMemoryCertificateStore | PgCertificateStore,
-  options?: { nativeScriptResolver?: NativeScriptResolver }
+  store: InMemoryCertificateStore | PgCertificateStore
 ): Promise<IngestionResult[]> {
   const results: IngestionResult[] = [];
 
   for (const event of events) {
     let evaluation: Evaluation;
     try {
-      evaluation = await evaluate(event, store, options);
+      evaluation = await evaluate(event, store);
     } catch (err) {
       if (err instanceof ExternalFailure) throw err.cause;
       // Anything the guards inside evaluate missed is still a property of this one input.

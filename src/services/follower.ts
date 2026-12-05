@@ -1,7 +1,7 @@
 import { CertificateRecord } from '../models/certificate';
 import { EmptyListingError, FailoverProvider, LabelItem, ProviderCheckpoint, ProviderClient, ProviderEvent, TxNotFoundError, TxPosition } from '../providers/provider';
-import { ingestProviderEvents, NativeScriptResolver, scopeIdOfEvent } from './certificate-ingestion';
-import { applyScopeChange, ScopeChange, ScriptUnavailableError } from './rejudge';
+import { ingestProviderEvents, scopeIdOfEvent } from './certificate-ingestion';
+import { applyScopeChange, ScopeChange } from './rejudge';
 import { InMemoryCertificateStore } from './certificate-service';
 import { PgCertificateStore } from './db';
 
@@ -20,7 +20,6 @@ export interface FollowerOptions {
   startHeight?: number;
   /** How many items the tip probe asks for. Larger gaps are read with further pages of the same size. */
   tipCount?: number;
-  nativeScriptResolver?: NativeScriptResolver;
   /** Pages the tip walk may read in one step before it hands over to the backfill. Default 20. */
   maxTipPages?: number;
   /** How often the whole label is re-listed oldest first to find registrations the tip walk missed. Default one hour; 0 disables. */
@@ -37,6 +36,11 @@ export interface FollowerOptions {
   rollbackConfirmMs?: number;
   /** Position lookups the rollback check may make per run for valid rows inside the window; the rest wait for the next run. Default 200. */
   maxPositionLookups?: number;
+  /**
+   * Judges stored verdicts again under the current rules; true once it has recorded that it is done. Set while the start-up
+   * re-judge could not finish, it is retried each time the rollback check runs, until it returns true.
+   */
+  retryRejudge?: () => Promise<boolean>;
   now?: () => number;
   /** Called after a step that ingested or moved the cursor, so a restart resumes there. */
   saveCheckpoint?: (checkpoint: ProviderCheckpoint) => Promise<void>;
@@ -85,6 +89,8 @@ export class Follower {
   /** Rows that passed every guard once, by row id, with the time it first happened. Forgotten on restart, which only delays retirement. */
   private readonly pendingRetirements = new Map<string, number>();
   private checkRuns = 0;
+  /** True while the re-judge of stored verdicts is unfinished and `retryRejudge` is set. */
+  private rejudgePending: boolean;
   /** The last row the lazy block index fill looked at, so the next run goes on from there. */
   private indexCursor: { height: number; id: string } | undefined;
   /** Rows the index fill could not place, by row id, until the check run number after which they are tried again. */
@@ -109,6 +115,7 @@ export class Follower {
     checkpoint?: ProviderCheckpoint
   ) {
     this.checkpoint = { cursor: checkpoint?.cursor ?? 1, lastTxHash: checkpoint?.lastTxHash };
+    this.rejudgePending = !!options.retryRejudge;
     this.tipCount = options.tipCount ?? 5;
     this.maxTipPages = options.maxTipPages ?? 20;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 3_600_000;
@@ -242,13 +249,12 @@ export class Follower {
 
   private async ingest(events: ProviderEvent[]) {
     if (!events.length) return;
-    const options = { nativeScriptResolver: this.options.nativeScriptResolver };
     try {
       // A transaction that was rolled back and is on chain again is not new: the registrations after it were
       // judged without it, so its scope is judged again from its position on.
       const back = await this.store.getRolledBackTxHashes(events.map((e) => e.txHash));
       const plain = events.filter((e) => !back.has(e.txHash));
-      await ingestProviderEvents(plain, this.store, options);
+      await ingestProviderEvents(plain, this.store);
       const byScope = new Map<string, ProviderEvent[]>();
       const scopeless: ProviderEvent[] = [];
       for (const e of events.filter((e) => back.has(e.txHash))) {
@@ -256,15 +262,10 @@ export class Follower {
         if (!scopeId) scopeless.push(e);
         else byScope.set(scopeId, [...(byScope.get(scopeId) ?? []), e]);
       }
-      await ingestProviderEvents(scopeless, this.store, options);
+      await ingestProviderEvents(scopeless, this.store);
       for (const [scopeId, additions] of byScope) {
-        try {
-          await applyScopeChange(this.store, { additions }, scopeId, { ...options, lookup: (h) => this.provider.fetchTx(h) });
-          this.options.log?.('re-included registrations judged again', { scopeId, count: additions.length });
-        } catch (err) {
-          if (!(err instanceof ScriptUnavailableError)) throw err;
-          (this.options.warn ?? this.options.log)?.('a native script could not be fetched; the re-included registrations stay out of service for now', { scopeId });
-        }
+        await applyScopeChange(this.store, { additions }, scopeId, { lookup: (h) => this.provider.fetchTx(h) });
+        this.options.log?.('re-included registrations judged again', { scopeId, count: additions.length });
       }
     } finally {
       // Stored, or the step failed and the next one starts from a fresh listing.
@@ -440,10 +441,24 @@ export class Follower {
     if (sinceLast < this.rollbackCheckIntervalMs && !confirming) return;
     const startedAt = this.now();
     this.lastRollbackCheck = startedAt;
+    await this.retryRejudgeIfPending();
     try {
       await this.onMember((member) => this.rollbackAttempt(startedAt, member));
     } catch (err) {
       (this.options.warn ?? this.options.log)?.('rollback check failed; retrying at the next interval', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** Runs the pending re-judge of stored verdicts on the rollback check's schedule; a failure is logged and tried again at the next check. */
+  private async retryRejudgeIfPending(): Promise<void> {
+    if (!this.rejudgePending || !this.options.retryRejudge) return;
+    try {
+      const retry = this.options.retryRejudge;
+      this.rejudgePending = !(await this.onMember(() => retry()));
+    } catch (err) {
+      (this.options.warn ?? this.options.log)?.('judging stored verdicts again failed; retrying at the next rollback check', {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -645,7 +660,6 @@ export class Follower {
     for (const id of [...this.pendingRetirements.keys()]) if (!ready.has(id) && !waiting.has(id)) this.pendingRetirements.delete(id);
 
     const retired: string[] = [];
-    let memberFailure: unknown;
     let rejudged = 0;
     if (scopeless.retire.length) {
       await this.store.markRolledBack(scopeless.retire);
@@ -656,16 +670,14 @@ export class Follower {
     for (const [scopeId, c] of changes) {
       try {
         const result = await applyScopeChange(this.store, c, scopeId, {
-          nativeScriptResolver: this.options.nativeScriptResolver,
           lookup: (h) => this.provider.fetchTx(h),
         });
         retired.push(...(c.retire ?? []));
         for (const id of c.retire ?? []) this.pendingRetirements.delete(id);
         rejudged += result.rejudged;
       } catch (err) {
-        // A script lookup that failed on the member counts against it, and the check is repeated on the next member
-        // once the other scopes are done; a store error does not.
-        if (this.failover?.noteFailure(err)) memberFailure ??= err;
+        // `applyScopeChange` answers its own position lookups and swallows their failures, so what reaches here is a
+        // store error: it says nothing about the provider, and the scope is tried again at the next run.
         warn?.('could not apply a rollback change to a scope; it stays as it was until the next run', {
           scopeId,
           error: err instanceof Error ? err.message : String(err),
@@ -676,7 +688,6 @@ export class Follower {
     if (changes.size || scopeless.moves.length) {
       this.options.log?.('rollback check applied', { retired: retired.length, rejudged, moved: scopeless.moves.length });
     }
-    if (memberFailure !== undefined) throw memberFailure;
   }
 
   /** Rows without a block index, from where the last run stopped, leaving out those that recently could not be placed. */

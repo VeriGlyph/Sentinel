@@ -60,7 +60,7 @@ describe('validateCip88', () => {
             867: {
                 0: '1.0.0',
                 1: {
-                    1: [0, `0x${'aa'.repeat(28)}`],
+                    1: [0, `0x${'aa'.repeat(28)}`, [`0x${'bb'.repeat(32)}`]],
                     2: [26],
                     3: ['Ed25519'],
                     4: 123,
@@ -78,7 +78,7 @@ describe('validateCip88', () => {
         const metadata = {
             867: {
                 1: {
-                    1: [0, `0x${'aa'.repeat(28)}`],
+                    1: [0, `0x${'aa'.repeat(28)}`, [`0x${'bb'.repeat(32)}`]],
                     2: [],
                     3: [0],
                     4: 1,
@@ -94,7 +94,7 @@ describe('validateCip88', () => {
     it('verifies an ed25519 witness', () => {
         const keyPair = nacl.sign.keyPair();
         const payload = {
-            1: [0, `0x${'aa'.repeat(28)}`, `0x${'bb'.repeat(32)}`],
+            1: [0, `0x${'aa'.repeat(28)}`, [`0x${'bb'.repeat(32)}`]],
             2: [],
             3: [0],
             4: 1,

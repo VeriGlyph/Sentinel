@@ -39,6 +39,12 @@ blockchain.
    ```
 4. Open the frontend at `http://localhost` (or `https://<DOMAIN>` if TLS is enabled). The API is served under `/api` and `/certificates`.
 
+## Validation
+
+A native script registration is judged against what it carries and nothing is fetched from a provider to complete it. Its scope must have exactly three elements, `[0, policy_id, [chunk, ...]]`, where the script is an array of at least one byte-string chunk of 1 to 64 bytes each (CIP-88, token-scope). A scope with another length, a script given as one byte string, an empty list, or a chunk that is not a byte string of that size makes the registration `invalid`. A stake pool scope must have exactly two elements.
+
+Verdicts are stored. When a release changes the validation rules it raises `RULES_VERSION` (`src/services/rejudge.ts`). At startup, before the first poll, Sentinel compares it with the version recorded in the database (table `sentinel_state`) and, when the recorded one is lower, judges every scope again from its stored payloads, in chain order by stored block height and index. Where a scope has two or more registrations in one block and their indexes are not all stored, the indexes are learned through the provider's lookup, as the rollback check does. Each scope is judged in its own transaction. A scope that fails, or whose order inside a block cannot be learned (no provider, or the lookup fails), keeps its stored verdicts while the others are judged. The version is recorded only when every scope was judged; until then the re-judge is retried at each rollback check as well as at the next start. A recorded version above the code's (an older release running over a newer database) is set back to the code's version with a warning and nothing is judged. A later upgrade then judges again. Each row whose status changes is logged at warn level, and each row whose scope or errors change without a status change at info level. Rows whose payload was never stored and rows taken out of service by a rollback keep their state.
+
 ## Notes
 
 - Postgres data is stored in the `pgdata` named volume. Remove it with `docker volume rm sentinel_pgdata` if you need a clean DB.

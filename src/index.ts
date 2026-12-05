@@ -8,6 +8,7 @@ import { certificatesRouter } from './routes/certificates';
 import { InMemoryCertificateStore } from './services/certificate-service';
 import { PgCertificateStore } from './services/db';
 import { Follower } from './services/follower';
+import { RULES_VERSION, rejudgeIfRulesChanged } from './services/rejudge';
 
 const logger = pino({
   transport: {
@@ -73,14 +74,28 @@ async function main() {
 
   await loadCheckpoint();
 
+  // Verdicts stored under older validation rules are judged again from the stored payloads before the first poll.
+  // A scope with registrations in one block whose order is not stored needs the provider; where that cannot be had the
+  // scope is left as it was and the whole is tried again on the rollback check's schedule.
+  const rejudgeOptions = {
+    log: { info: (msg: string, info?: Record<string, unknown>) => logger.info(info, msg), warn: (msg: string, info?: Record<string, unknown>) => logger.warn(info, msg) },
+    lookup: provider ? (txHash: string) => provider!.fetchTx(txHash) : undefined,
+  };
+  let rejudgeDone = false;
+  try {
+    rejudgeDone = (await rejudgeIfRulesChanged(store, rejudgeOptions)).recordedVersion >= RULES_VERSION;
+  } catch (err) {
+    logger.error({ err }, 'could not judge stored verdicts again; they are tried again at the next rollback check and at the next start');
+  }
+
   const follower = provider
     ? new Follower(
         provider,
         store,
         {
           startHeight,
-          nativeScriptResolver: provider,
           reconcileIntervalMs,
+          retryRejudge: rejudgeDone ? undefined : async () => (await rejudgeIfRulesChanged(store, rejudgeOptions)).recordedVersion >= RULES_VERSION,
           rollbackCheckIntervalMs: parseCount('ROLLBACK_CHECK_INTERVAL_MS', process.env.ROLLBACK_CHECK_INTERVAL_MS, 3_600_000, (m) => logger.warn(m)),
           rollbackConfirmMs: parseConfirmMs(process.env.ROLLBACK_CONFIRM_MS, (m) => logger.warn(m)),
           rollbackWindowBlocks: parseCount('ROLLBACK_WINDOW_BLOCKS', process.env.ROLLBACK_WINDOW_BLOCKS, 2160, (m) => logger.warn(m)),

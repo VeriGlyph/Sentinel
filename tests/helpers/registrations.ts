@@ -23,9 +23,9 @@ export const keyHash = getHash(polKeyHex, 28);
 export const scriptCbor = cbor.encode([0, Buffer.from(keyHash, 'hex')]).toString('hex');
 export const policy = getHash('00' + scriptCbor, 28);
 
-/** A v1 registration for a native-script policy that carries no script, signed by the policy key. */
+/** A v1 registration for a native-script policy that carries its script as one chunk, signed by the policy key. */
 export function policyPayload(nonce: number) {
-  const x: any = { 1: { 1: [0, `0x${policy}`, []], 2: [], 3: [0], 4: nonce }, 2: [[`0x${polKeyHex}`, '']] };
+  const x: any = { 1: { 1: [0, `0x${policy}`, [`0x${scriptCbor}`]], 2: [], 3: [0], 4: nonce }, 2: [[`0x${polKeyHex}`, '']] };
   x[2][0][1] = `0x${Buffer.from(nacl.sign.detached(hexToBytes(normalizeForSignature(x[1], false)), polKp.secretKey)).toString('hex')}`;
   return x;
 }

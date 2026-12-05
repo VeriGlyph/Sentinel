@@ -230,7 +230,7 @@ async function main() {
   const prevTx = new Map((prev?.txs ?? []).map((t) => [t.hash, t]));
   const lost = (prev?.txs ?? []).filter((t) => !txs.some((n) => n.hash === t.hash)).map((t) => t.hash);
   if (lost.length) fail(`pinned in the existing fixture but absent from this collection: ${lost.join(' ')}`);
-  const result = await runPipeline({ network, txs, scripts });
+  const result = await runPipeline({ txs });
   for (const t of txs) {
     const old = prevTx.get(t.hash);
     if (old && !repin) {

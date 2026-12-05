@@ -4,7 +4,7 @@ import { CorpusFile, runPipeline } from './helpers/registration-corpus';
 
 /**
  * Pins, per transaction, the status and errors the pipeline produces in production for every real label 867
- * registration on mainnet and preprod, with scripts resolved by the real BlockfrostProvider over a stubbed fetch.
+ * registration on mainnet and preprod. A native script registration is judged against the script chunks it carries; no script is fetched.
  * A change to validation or to the provider has to update the pins deliberately. Two ways to repin:
  *   npx ts-node scripts/collect-registration-corpus.ts --repin-offline <mainnet|preprod>
  *     recomputes pinned_status and pinned_errors from the committed fixture, with no network or database access;

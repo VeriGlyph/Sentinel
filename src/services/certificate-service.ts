@@ -11,6 +11,7 @@ export interface CertificateFilters {
 export class InMemoryCertificateStore {
   private store: Map<string, CertificateRecord> = new Map();
   private writes = 0;
+  private rulesVersion = 0;
 
   /** Counts writes, so a reader that caches results can tell they have gone stale. */
   get revision(): number {
@@ -115,6 +116,29 @@ export class InMemoryCertificateStore {
       this.writes++;
       throw err;
     }
+  }
+
+  /** Distinct scope ids of the rows in service. */
+  async getScopeIds(): Promise<string[]> {
+    const ids = new Set<string>();
+    for (const r of this.store.values()) if (r.status !== 'rolled_back' && r.scopeId) ids.add(r.scopeId);
+    return [...ids].sort();
+  }
+
+  /** In-service rows that carry no scope, oldest first. */
+  async getScopelessCertificates(): Promise<CertificateRecord[]> {
+    return [...this.store.values()]
+      .filter((r) => r.status !== 'rolled_back' && !r.scopeId)
+      .sort((a, b) => a.blockHeight - b.blockHeight || (a.id < b.id ? -1 : 1));
+  }
+
+  /** The version of the validation rules the stored verdicts were last judged under; 0 when none was recorded. */
+  async getRulesVersion(): Promise<number> {
+    return this.rulesVersion;
+  }
+
+  async setRulesVersion(version: number): Promise<void> {
+    this.rulesVersion = version;
   }
 
   async getMaxNonce(scopeId: string): Promise<number | undefined> {

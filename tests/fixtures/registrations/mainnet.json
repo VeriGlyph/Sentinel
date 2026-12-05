@@ -12,8 +12,8 @@
   {
    "tx": "fbc1371698a0d5ee6468c5bfdbafa20d6de908ebce6ae81f43877961e6ebd5cd",
    "live": "unparsed",
-   "pinned": "valid",
-   "reason": "The live service read the script of a Blockfrost answer from the wrong field (script instead of json) and reported the policy script unavailable; read correctly, the script holds the witness key, as Koios serves it."
+   "pinned": "invalid",
+   "reason": "The live service read the script of a Blockfrost answer from the wrong field (script instead of json) and reported the policy script unavailable. The registration carries its script as one byte string, where the CIP-88 token-scope rule requires an array of byte-string chunks, so it is invalid whatever script is fetched."
   }
  ],
  "scripts": {
@@ -9804,8 +9804,10 @@
    "live_errors": [
     "native script body unavailable for policy verification"
    ],
-   "pinned_status": "valid",
-   "pinned_errors": null
+   "pinned_status": "invalid",
+   "pinned_errors": [
+    "native script must be an array of byte-string chunks, not a single byte string"
+   ]
   },
   {
    "hash": "d22e438f58013918d7fbb1af9b6a05a95cd575f8af5c28471543dca7602dceac",

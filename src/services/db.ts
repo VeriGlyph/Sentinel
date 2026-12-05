@@ -277,6 +277,38 @@ export class PgCertificateStore {
     this.bump();
   }
 
+  /** Distinct scope ids of the rows in service. */
+  async getScopeIds(): Promise<string[]> {
+    const rows = (await this.knex('certificates')
+      .whereNot('status', 'rolled_back')
+      .whereNotNull('scope_id')
+      .distinct('scope_id')
+      .orderBy('scope_id')) as { scope_id: string }[];
+    return rows.map((r) => r.scope_id);
+  }
+
+  /** In-service rows that carry no scope, oldest first. */
+  async getScopelessCertificates(): Promise<CertificateRecord[]> {
+    const rows = (await this.knex('certificates')
+      .whereNot('status', 'rolled_back')
+      .whereNull('scope_id')
+      .orderBy([{ column: 'block_height', order: 'asc' }, { column: 'id', order: 'asc' }])) as CertificateRow[];
+    return rows.map(toRecord);
+  }
+
+  /** The version of the validation rules the stored verdicts were last judged under; 0 when none was recorded. */
+  async getRulesVersion(): Promise<number> {
+    const row = (await this.knex('sentinel_state').where('name', 'rules_version').first()) as { value: string } | undefined;
+    return row ? Number(row.value) : 0;
+  }
+
+  async setRulesVersion(version: number): Promise<void> {
+    await this.knex('sentinel_state')
+      .insert({ name: 'rules_version', value: String(version) })
+      .onConflict('name')
+      .merge({ value: String(version), updated_at: this.knex.fn.now() });
+  }
+
   async getMaxNonce(scopeId: string): Promise<number | undefined> {
     const row = (await this.knex('certificates')
       .where({ scope_id: scopeId, status: 'valid' })
