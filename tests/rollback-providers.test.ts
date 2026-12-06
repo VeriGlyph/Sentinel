@@ -143,6 +143,6 @@ describe('Koios', () => {
     await s.sweep();
     expect(await s.status('f'.repeat(64))).toBe('rolled_back');
     expect([await s.status(early), await s.status(replay)]).toEqual(['valid', 'invalid']);
-    expect((await s.store.getLatestCertificate(p.poolId))?.txHash).toBe(early);
+    expect((await s.store.getLatestCertificate(p.poolId, undefined, "pool"))?.txHash).toBe(early);
   });
 });

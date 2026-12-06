@@ -222,7 +222,9 @@ async function evaluate(
     if (scopeId && incomingNonce !== undefined) {
       const maxNonce =
         'getMaxNonce' in store && typeof store.getMaxNonce === 'function'
-          ? await external<number | undefined>(() => (store as any).getMaxNonce(scopeId))
+          ? await external<number | undefined>(() =>
+              (store as any).getMaxNonce(scopeId, data.scope.scopeType === 'stake_pool' ? 'pool' : 'policy')
+            )
           : undefined;
       if (maxNonce !== undefined && incomingNonce <= maxNonce) {
         status = 'invalid';
@@ -265,6 +267,19 @@ async function evaluate(
       } else if (!poolCheck.value) {
         status = 'invalid';
         ingestionErrors.push('no witness signed by the pool cold key');
+      }
+    }
+
+    // CIP-88, 1. Scope: the second element of a native script scope is the script hash (policy id), the blake2b-224
+    // hash of 0x00 followed by the script's CBOR, which the chunks carry end to end.
+    if (status === 'valid' && data.scope.scopeType === 'native_script') {
+      const hashed = guarded(() => getHash(`00${(data.scope.policyScripts ?? []).map((c) => normalizeHex(c)).join('')}`, 28));
+      if (!hashed.ok) {
+        status = 'invalid';
+        ingestionErrors.push(failureMessage(hashed.message));
+      } else if (hashed.value !== normalizeHex(data.scope.policyId ?? '')) {
+        status = 'invalid';
+        ingestionErrors.push('policy id does not match the script hash');
       }
     }
 

@@ -188,7 +188,7 @@ function suite(name: string, makeStore: () => Promise<AnyStore>, cleanup: (store
       const served = await server.latest();
       expect(served.nonce).toBe(1);
       expect(served.parsedPayload.calidusKey).toBe(`0x${calidus(1)}`);
-      expect(await store.getMaxNonce(poolId)).toBe(1);
+      expect(await store.getMaxNonce(poolId, "pool")).toBe(1);
       expect(warn).toHaveBeenCalledWith(expect.stringMatching(/no longer on chain/), expect.anything());
       const listed = await server.byStatus('rolled_back');
       expect(listed.map((r) => r.txHash)).toEqual([h(2)]);

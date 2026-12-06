@@ -78,10 +78,11 @@ describeWithDb('PgCertificateStore against PostgreSQL', () => {
   it('getMaxNonce counts valid registrations only', async () => {
     const tx = valid[0];
     const scope = (tx.metadatum_json as any)['1']['1'][1];
-    expect(await store.getMaxNonce(scope.replace(/^0x/, ''))).toBeUndefined();
+    const type = (tx.metadatum_json as any)['1']['1'][0] === 1 ? 'pool' : 'policy';
+    expect(await store.getMaxNonce(scope.replace(/^0x/, ''), type)).toBeUndefined();
     await ingestProviderEvents([toEvent(tx)], store);
     const nonce = (tx.metadatum_json as any)['1']['4'];
-    expect(await store.getMaxNonce(scope.replace(/^0x/, ''))).toBe(nonce);
+    expect(await store.getMaxNonce(scope.replace(/^0x/, ''), type)).toBe(nonce);
   });
 
   it('stores a null-metadata item as unparsed', async () => {
