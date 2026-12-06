@@ -1,5 +1,5 @@
 import knexFactory, { Knex } from 'knex';
-import { CertificateRecord, CertificateStatus, ROLLED_BACK_MESSAGE, SerialisedRecord } from '../models/certificate';
+import { CertificateRecord, CertificateStatus, ScopeType, ROLLED_BACK_MESSAGE, SerialisedRecord } from '../models/certificate';
 
 type CertificateRow = {
   id: string;
@@ -27,6 +27,7 @@ export interface CertificateFilters {
   txHash?: string;
   provider?: string;
   scopeId?: string;
+  scopeType?: ScopeType;
 }
 
 /** The driver returns timestamps as Date objects; records carry ISO strings. */
@@ -183,6 +184,7 @@ export class PgCertificateStore {
         if (filters.txHash) qb.where('tx_hash', filters.txHash);
         if (filters.provider) qb.where('provider', filters.provider);
         if (filters.scopeId) qb.where('scope_id', filters.scopeId);
+        if (filters.scopeType) qb.where('scope_type', filters.scopeType);
       })
       .orderBy('observed_at', 'desc')
       .limit(1000)) as CertificateRow[];
@@ -309,18 +311,20 @@ export class PgCertificateStore {
       .merge({ value: String(version), updated_at: this.knex.fn.now() });
   }
 
-  async getMaxNonce(scopeId: string): Promise<number | undefined> {
-    const row = (await this.knex('certificates')
-      .where({ scope_id: scopeId, status: 'valid' })
+  /** The highest valid nonce of a scope; a scope is its type ('policy' or 'pool') and id together (STA-001), and the type is required so that no caller counts another type's rows. */
+  async getMaxNonce(scopeId: string, scopeType: ScopeType): Promise<number | undefined> {
+    const qb = this.knex('certificates').where({ scope_id: scopeId, scope_type: scopeType, status: 'valid' });
+    const row = (await qb
       .max('nonce as max')
       .first()) as { max: number | string | null } | undefined;
     return row?.max !== null && row?.max !== undefined ? Number(row.max) : undefined;
   }
 
-  async getLatestCertificate(scopeId: string, slot?: number): Promise<CertificateRecord | undefined> {
+  /** The valid registration with the highest nonce for the scope; `scopeType` ('policy' or 'pool') keeps a policy id and a pool id apart, and is required. */
+  async getLatestCertificate(scopeId: string, slot: number | undefined, scopeType: ScopeType): Promise<CertificateRecord | undefined> {
     const qb = this.knex('certificates')
-      .where({ scope_id: scopeId, status: 'valid' })
-      .orderBy([{ column: 'nonce', order: 'desc' }, { column: 'slot', order: 'desc' }]);
+      .where({ scope_id: scopeId, scope_type: scopeType, status: 'valid' })
+      .orderBy([{ column: 'nonce', order: 'desc', nulls: 'last' }, { column: 'slot', order: 'desc' }]);
     if (slot !== undefined) {
       qb.andWhere('slot', '<=', slot);
     }

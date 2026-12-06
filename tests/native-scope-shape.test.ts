@@ -98,12 +98,12 @@ describe('the shape of a native script scope', () => {
       const [bad] = await ingestProviderEvents([rejectedEvent()], store);
       expect(bad.record.status).toBe('invalid');
       expect(await store.getCertificates({ scopeId: policy })).toHaveLength(1);
-      expect(await store.getMaxNonce(policy)).toBeUndefined();
-      expect(await store.getLatestCertificate(policy)).toBeUndefined();
+      expect(await store.getMaxNonce(policy, "policy")).toBeUndefined();
+      expect(await store.getLatestCertificate(policy, undefined, "policy")).toBeUndefined();
       // A later well-formed registration with the lowest nonce is not blocked by it.
       const [good] = await ingestProviderEvents([event(2, policyPayload(1), 200)], store);
       expect(good.record.status).toBe('valid');
-      expect((await store.getLatestCertificate(policy))?.txHash).toBe(h(2));
+      expect((await store.getLatestCertificate(policy, undefined, "policy"))?.txHash).toBe(h(2));
     });
 
     it('is retired and judged again with its scope without becoming live', async () => {

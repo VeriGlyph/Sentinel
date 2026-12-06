@@ -1,4 +1,4 @@
-import { CertificateRecord, CertificateStatus, ROLLED_BACK_MESSAGE, SerialisedRecord } from '../models/certificate';
+import { CertificateRecord, CertificateStatus, ScopeType, ROLLED_BACK_MESSAGE, SerialisedRecord } from '../models/certificate';
 
 export interface CertificateFilters {
   status?: CertificateStatus;
@@ -6,6 +6,7 @@ export interface CertificateFilters {
   txHash?: string;
   provider?: string;
   scopeId?: string;
+  scopeType?: ScopeType;
 }
 
 export class InMemoryCertificateStore {
@@ -30,6 +31,7 @@ export class InMemoryCertificateStore {
       if (filters.txHash && record.txHash !== filters.txHash) return false;
       if (filters.provider && record.provider !== filters.provider) return false;
       if (filters.scopeId && record.scopeId !== filters.scopeId) return false;
+      if (filters.scopeType && record.scopeType !== filters.scopeType) return false;
       return true;
     });
   }
@@ -141,14 +143,20 @@ export class InMemoryCertificateStore {
     this.rulesVersion = version;
   }
 
-  async getMaxNonce(scopeId: string): Promise<number | undefined> {
-    const matching = [...this.store.values()].filter((r) => r.scopeId === scopeId && r.status === 'valid');
+  /** The highest valid nonce of a scope; a scope is its type ('policy' or 'pool') and id together (STA-001), and the type is required so that no caller counts another type's rows. */
+  async getMaxNonce(scopeId: string, scopeType: ScopeType): Promise<number | undefined> {
+    const matching = [...this.store.values()].filter(
+      (r) => r.scopeId === scopeId && r.status === 'valid' && r.scopeType === scopeType
+    );
     if (!matching.length) return undefined;
     return Math.max(...matching.map((r) => r.nonce ?? 0));
   }
 
-  async getLatestCertificate(scopeId: string, slot?: number): Promise<CertificateRecord | undefined> {
-    const matching = [...this.store.values()].filter((r) => r.scopeId === scopeId && r.status === 'valid');
+  /** The valid registration with the highest nonce for the scope; `scopeType` ('policy' or 'pool') keeps a policy id and a pool id apart, and is required. */
+  async getLatestCertificate(scopeId: string, slot: number | undefined, scopeType: ScopeType): Promise<CertificateRecord | undefined> {
+    const matching = [...this.store.values()].filter(
+      (r) => r.scopeId === scopeId && r.status === 'valid' && r.scopeType === scopeType
+    );
     const filtered = slot !== undefined ? matching.filter((r) => r.slot <= slot) : matching;
     return filtered.sort((a, b) => (b.nonce ?? 0) - (a.nonce ?? 0) || b.slot - a.slot)[0];
   }

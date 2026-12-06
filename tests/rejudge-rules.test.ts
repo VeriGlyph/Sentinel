@@ -29,10 +29,12 @@ type AnyStore = InMemoryCertificateStore | PgCertificateStore;
 const kp = nacl.sign.keyPair.fromSeed(new Uint8Array(32).fill(67));
 const keyHex = Buffer.from(kp.publicKey).toString('hex');
 const scriptCbor = cbor.encode([0, Buffer.from(getHash(keyHex, 28), 'hex')]).toString('hex');
-const policy = (n: number) => getHash(`0${n}` + scriptCbor, 28);
+// One script per policy `n` (the key hash plus a time lock that differs), so that each policy id is the real script hash (CIP-88, 1. Scope).
+const scriptFor = (n: number) => cbor.encode([1, [[0, Buffer.from(getHash(keyHex, 28), 'hex')], [4, n]]]).toString('hex');
+const policy = (n: number) => getHash(`00${scriptFor(n)}`, 28);
 
 /** A signed v1 registration for policy `n` with the given script field. */
-function native(n: number, nonce: number, script: unknown = [`0x${scriptCbor}`]) {
+function native(n: number, nonce: number, script: unknown = [`0x${scriptFor(n)}`]) {
   const x: any = { 1: { 1: [0, `0x${policy(n)}`, script], 2: [], 3: [0], 4: nonce }, 2: [[`0x${keyHex}`, '']] };
   x[2][0][1] = `0x${Buffer.from(nacl.sign.detached(hexToBytes(normalizeForSignature(x[1], false)), kp.secretKey)).toString('hex')}`;
   return x;
@@ -136,7 +138,7 @@ function suite(name: string, makeStore: () => Promise<AnyStore>, cleanup: (store
 
       expect(await statuses(store)).toEqual({ [h(1)]: 'invalid', [h(2)]: 'valid' });
       expect(report.changed).toHaveLength(2);
-      expect((await store.getLatestCertificate(policy(1)))?.txHash).toBe(h(2));
+      expect((await store.getLatestCertificate(policy(1), undefined, "policy"))?.txHash).toBe(h(2));
     });
 
     it('orders the rows of a scope by block height and index, not by the order they were stored in', async () => {
@@ -337,7 +339,7 @@ function suite(name: string, makeStore: () => Promise<AnyStore>, cleanup: (store
     it('keeps an unrelated pool scope valid and its Calidus key served', async () => {
       await ingestProviderEvents([event(1, poolPayload(1))], store);
       await rejudgeIfRulesChanged(store, { log });
-      expect((await store.getLatestCertificate(poolId))?.txHash).toBe(h(1));
+      expect((await store.getLatestCertificate(poolId, undefined, "pool"))?.txHash).toBe(h(1));
     });
   });
 }

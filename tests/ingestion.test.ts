@@ -126,7 +126,9 @@ describe('ingestProviderEvents', () => {
         const pubKeyHex = Buffer.from(pubKey).toString('hex');
         const pubKeyHash = getHash(pubKeyHex, 28);
         const scriptCbor = cbor.encode([0, Buffer.from(pubKeyHash, 'hex')]).toString('hex');
-        const policyId = opts?.policyId ?? getHash(scriptCbor, 28);
+        // CIP-88, 1. Scope: the policy id is the blake2b-224 hash of 0x00 followed by the script's CBOR.
+        const chunks = (opts?.policyScripts ?? [`0x${scriptCbor}`]).map((c) => c.replace(/^0x/, '')).join('');
+        const policyId = opts?.policyId ?? getHash(`00${chunks}`, 28);
         const payload = {
             1: {
                 1: [0, `0x${policyId}`, opts?.policyScripts ?? [`0x${scriptCbor}`]],
@@ -231,7 +233,7 @@ describe('ingestProviderEvents', () => {
         expect(record.status).toBe('invalid');
         expect((record.parsedPayload as ParsedCip88 | undefined)?.signatureValid).toBe(true);
         expect(record.validationErrors?.join(' ')).toMatch(/pool cold key/i);
-        expect(await store.getLatestCertificate(poolId)).toBeUndefined();
+        expect(await store.getLatestCertificate(poolId, undefined, "pool")).toBeUndefined();
     });
 
     it('ignores a rejected stake pool registration when checking the next nonce', async () => {
@@ -244,7 +246,7 @@ describe('ingestProviderEvents', () => {
 
         await ingestProviderEvents([rejected.event, accepted.event], store);
 
-        const latest = await store.getLatestCertificate(poolId);
+        const latest = await store.getLatestCertificate(poolId, undefined, "pool");
         expect(latest?.txHash).toBe('pool-cold-key');
         expect((latest?.parsedPayload as ParsedCip88 | undefined)?.calidusKey).toBe(`0x${accepted.calidusKeyHex}`);
     });

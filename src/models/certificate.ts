@@ -3,6 +3,9 @@ export type CertificateStatus = 'valid' | 'invalid' | 'unparsed' | 'rolled_back'
 /** Stored for a registration whose transaction the provider no longer lists and no longer finds on chain. */
 export const ROLLED_BACK_MESSAGE = 'transaction is no longer on chain (rolled back)';
 
+/** The kind of scope a registration names: a native-script policy or a stake pool. */
+export type ScopeType = 'policy' | 'pool';
+
 export interface CertificateRecord {
   id: string;
   txHash: string;

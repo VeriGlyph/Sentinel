@@ -227,7 +227,7 @@ export async function applyScopeChange(
  * already stored; at the next start every scope is judged again from its stored payloads. History:
  *   1  a native script scope must have exactly three elements and carry its script as 1 to 64 byte chunks.
  */
-export const RULES_VERSION = 1;
+export const RULES_VERSION = 2;
 
 export interface RejudgeLog {
   info?: (msg: string, info?: Record<string, unknown>) => void;
